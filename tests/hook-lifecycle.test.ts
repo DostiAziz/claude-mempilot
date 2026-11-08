@@ -58,6 +58,12 @@ describe('Codex CLI Compatibility (#744)', () => {
       expect(adapter).toBe(codexAdapter);
     });
 
+    it('should return codexAdapter for codex-cli', async () => {
+      const { getPlatformAdapter, codexAdapter } = await import('../src/cli/adapters/index.js');
+      const adapter = getPlatformAdapter('codex-cli');
+      expect(adapter).toBe(codexAdapter);
+    });
+
     it('should return rawAdapter for any unrecognized platform string', async () => {
       const { getPlatformAdapter, rawAdapter } = await import('../src/cli/adapters/index.js');
       const adapter = getPlatformAdapter('some-future-cli');

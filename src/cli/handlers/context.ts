@@ -226,7 +226,7 @@ export const contextHandler: EventHandler = {
     // This run is the thread's re-injection, so a Codex compaction it was
     // waiting on is answered and its next tool call does not repeat the
     // timeline (see src/shared/codex-compaction-gate.ts).
-    if (input.platform === 'codex') {
+    if (input.platform === 'codex' || input.platform === 'codex-cli') {
       clearTimelinePending(input.sessionId, input.agentId);
     }
 
@@ -267,7 +267,8 @@ export const contextHandler: EventHandler = {
     // limit, causing Codex to discard the entire payload (including context).
     const showTerminalOutput =
       settings.CLAUDE_MEM_CONTEXT_SHOW_TERMINAL_OUTPUT === 'true'
-      && input.platform !== 'codex';
+      && input.platform !== 'codex'
+      && input.platform !== 'codex-cli';
 
     // Server runtime reads the shared server (plan-24 step 4). When the server
     // settings are incomplete, resolveRuntimeContext() falls back to the worker,
@@ -329,7 +330,7 @@ export const contextHandler: EventHandler = {
 
     // ponytail: Codex's MCP normally starts the worker; this one bounded
     // fallback covers cold sessions without the old startup process chain.
-    const workerOptions = input.platform === 'codex'
+    const workerOptions = (input.platform === 'codex' || input.platform === 'codex-cli')
       ? { workerStartupTimeoutMs: HOOK_TIMEOUTS.POST_SPAWN_WAIT, timeoutMs: 2_000 }
       : undefined;
     let workerOutageNotice: string | null = null;

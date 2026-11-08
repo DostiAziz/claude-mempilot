@@ -125,7 +125,7 @@ export const observationHandler: EventHandler = {
       try {
         await runtime.client.recordEvent(
           event,
-          input.platform === 'codex' ? { timeoutMs: SERVER_OBSERVATION_TIMEOUT_MS } : undefined,
+          (input.platform === 'codex' || input.platform === 'codex-cli') ? { timeoutMs: SERVER_OBSERVATION_TIMEOUT_MS } : undefined,
         );
         logger.debug('HOOK', 'Observation sent successfully via server', { toolName });
         return { continue: true, suppressOutput: true };

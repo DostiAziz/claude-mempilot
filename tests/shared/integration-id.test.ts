@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { canonicalIntegrationId } from '../../src/shared/integration-id.js';
 import { getPlatformAdapter } from '../../src/cli/adapters/index.js';
 import { claudeCodeAdapter } from '../../src/cli/adapters/claude-code.js';
+import { codexAdapter } from '../../src/cli/adapters/codex.js';
 import { detectInstalledIDEs } from '../../src/npx-cli/commands/ide-detection.js';
 
 describe("'claude' is an alias for Claude Code (#2835)", () => {
@@ -29,5 +30,11 @@ describe("'claude' is an alias for Claude Code (#2835)", () => {
 
   it('uses the Claude Code adapter for hook claude', () => {
     expect(getPlatformAdapter('claude')).toBe(claudeCodeAdapter);
+  });
+
+  it('uses the Codex adapter for hook codex and codex-cli', () => {
+    expect(getPlatformAdapter('codex')).toBe(codexAdapter);
+    expect(getPlatformAdapter('codex-cli')).toBe(codexAdapter);
+    expect(getPlatformAdapter(canonicalIntegrationId('codex'))).toBe(codexAdapter);
   });
 });

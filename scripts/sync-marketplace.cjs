@@ -131,6 +131,14 @@ function main() {
       });
     }
 
+    const CODEX_CACHE_VERSION_PATH = path.join(os.homedir(), '.codex', 'plugins', 'cache', 'claude-mem-local', 'mempilot', version);
+    if (existsSync(path.dirname(CODEX_CACHE_VERSION_PATH))) {
+      console.log(`Syncing to Codex cache folder (version ${version})...`);
+      mirrorDirectory(pluginDir, CODEX_CACHE_VERSION_PATH, {
+        exclude: ['.git', ...getGitignoreExcludes(pluginDir)]
+      });
+    }
+
     console.log(`Running bun install in cache folder (version ${version})...`);
     execSync(`bun install`, { cwd: CACHE_VERSION_PATH, stdio: 'inherit' });
 

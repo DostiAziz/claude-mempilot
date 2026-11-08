@@ -19,6 +19,7 @@ export const ANTIGRAVITY_HOOK_TIMEOUT_MS = 30_000;
 export const SESSION_START_HOOK_LIMIT_MS: Readonly<Record<string, number>> = Object.freeze({
   'claude-code': 60_000,
   codex: 20_000,
+  'codex-cli': 20_000,
   'antigravity-cli': ANTIGRAVITY_HOOK_TIMEOUT_MS,
   antigravity: ANTIGRAVITY_HOOK_TIMEOUT_MS,
 });

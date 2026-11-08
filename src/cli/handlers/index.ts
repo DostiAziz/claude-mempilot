@@ -108,7 +108,7 @@ export const sessionInitContextHandler: EventHandler = {
 export const observationWithPendingTimelineHandler: EventHandler = {
   async execute(input) {
     const observationResult = await observationHandler.execute(input);
-    if (input.platform !== 'codex' || !takeTimelinePending(input.sessionId, input.agentId)) {
+    if ((input.platform !== 'codex' && input.platform !== 'codex-cli') || !takeTimelinePending(input.sessionId, input.agentId)) {
       return observationResult;
     }
 

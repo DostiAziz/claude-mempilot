@@ -11,8 +11,10 @@ export function getPlatformAdapter(platform: string): PlatformAdapter {
   switch (platform) {
     case 'claude':
     case 'claude-code': return claudeCodeAdapter;
-    case 'codex': return codexAdapter;
-    case 'cursor': return cursorAdapter;
+    case 'codex':
+    case 'codex-cli': return codexAdapter;
+    case 'cursor':
+    case 'cursor-cli': return cursorAdapter;
     case 'kimi': return kimiAdapter;
     case 'windsurf': return windsurfAdapter;
     case 'antigravity': case 'antigravity-cli': return antigravityCliAdapter;
