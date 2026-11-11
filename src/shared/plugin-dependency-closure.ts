@@ -46,7 +46,13 @@ export function findMissingPluginDependencies(pluginRoot: string): string[] {
   }
   if (declared.length === 0) return [];
 
-  const nodeModulesPath = path.join(pluginRoot, 'node_modules');
+  let nodeModulesPath = path.join(pluginRoot, 'node_modules');
+  if (!existsSync(nodeModulesPath)) {
+    const parentNodeModules = path.join(path.dirname(pluginRoot), 'node_modules');
+    if (existsSync(parentNodeModules)) {
+      nodeModulesPath = parentNodeModules;
+    }
+  }
   const missing = declared.filter(dep => !existsSync(path.join(nodeModulesPath, ...dep.split('/'), 'package.json')));
 
   if (declared.includes('zod') && !missing.includes('zod')) {

@@ -572,33 +572,48 @@ export function compareVersionsDescending(a: string, b: string): number {
   return a < b ? 1 : a > b ? -1 : 0;
 }
 
+export function defaultCacheRoots(): string[] {
+  const base = path.join(path.dirname(path.dirname(MARKETPLACE_ROOT)), 'cache', 'thedotmack');
+  return [
+    path.join(base, 'mempilot'),
+    path.join(base, 'claude-mem'),
+  ];
+}
+
 export function cacheWorkerScriptCandidates(
-  cacheRoot: string = path.join(path.dirname(path.dirname(MARKETPLACE_ROOT)), 'cache', 'thedotmack', 'claude-mem')
+  cacheRoot: string | string[] = defaultCacheRoots()
 ): WorkerScriptCandidate[] {
-  try {
-    return readdirSync(cacheRoot)
-      .filter(name => /^\d/.test(name))
-      .map(name => path.join(cacheRoot, name))
-      .filter(versionDir => {
-        try {
-          if (!statSync(versionDir).isDirectory()) return false;
-        } catch {
-          return false;
-        }
-        // Claude Code stamps superseded cache versions with .orphaned_at when
-        // a new version installs. An orphaned dir must never outrank the live
-        // install: the 2026-07-22 restart storm happened because the stamp
-        // bumped the OLD dir's mtime and the then mtime-ordered resolver
-        // respawned 13.11.0 under a 13.12.0 plugin indefinitely.
-        return !existsSync(path.join(versionDir, '.orphaned_at'));
-      })
-      .map(versionDir => ({
-        scriptPath: candidateWorkerScriptPath(versionDir),
-        version: path.basename(versionDir),
-      }));
-  } catch {
-    return [];
+  const roots = Array.isArray(cacheRoot) ? cacheRoot : [cacheRoot];
+  const candidates: WorkerScriptCandidate[] = [];
+  for (const root of roots) {
+    try {
+      if (!existsSync(root)) continue;
+      const found = readdirSync(root)
+        .filter(name => /^\d/.test(name))
+        .map(name => path.join(root, name))
+        .filter(versionDir => {
+          try {
+            if (!statSync(versionDir).isDirectory()) return false;
+          } catch {
+            return false;
+          }
+          // Claude Code stamps superseded cache versions with .orphaned_at when
+          // a new version installs. An orphaned dir must never outrank the live
+          // install: the 2026-07-22 restart storm happened because the stamp
+          // bumped the OLD dir's mtime and the then mtime-ordered resolver
+          // respawned 13.11.0 under a 13.12.0 plugin indefinitely.
+          return !existsSync(path.join(versionDir, '.orphaned_at'));
+        })
+        .map(versionDir => ({
+          scriptPath: candidateWorkerScriptPath(versionDir),
+          version: path.basename(versionDir),
+        }));
+      candidates.push(...found);
+    } catch {
+      // ignore
+    }
   }
+  return candidates;
 }
 
 function readPackageVersion(packageJsonPath: string): string | null {
@@ -616,7 +631,7 @@ function readPackageVersion(packageJsonPath: string): string | null {
 
 /** Where resolveWorkerScript() looks. Injectable so tests can use temp roots. */
 export interface WorkerScriptSearchRoots {
-  cacheRoot: string;
+  cacheRoot: string | string[];
   marketplaceRoot: string;
   cwd: string;
   /** The file treated as the running code for the cwd trust check; defaults to this module. */
@@ -625,7 +640,7 @@ export interface WorkerScriptSearchRoots {
 
 function defaultWorkerScriptSearchRoots(): WorkerScriptSearchRoots {
   return {
-    cacheRoot: path.join(path.dirname(path.dirname(MARKETPLACE_ROOT)), 'cache', 'thedotmack', 'claude-mem'),
+    cacheRoot: defaultCacheRoots(),
     marketplaceRoot: MARKETPLACE_ROOT,
     cwd: process.cwd(),
   };

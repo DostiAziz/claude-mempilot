@@ -81,6 +81,21 @@ describe('cacheWorkerScriptCandidates', () => {
     expect(versions).toEqual(['13.12.0']);
   });
 
+  test('resolves candidates across multiple cache roots', () => {
+    const mempilotCache = makeCacheRoot();
+    const claudeMemCache = makeCacheRoot();
+    makeVersionDir(mempilotCache, '16.0.0');
+    makeVersionDir(claudeMemCache, '15.12.0');
+
+    const candidates = cacheWorkerScriptCandidates([mempilotCache, claudeMemCache]);
+    const versions = candidates.map(c => c.version);
+    expect(versions).toContain('16.0.0');
+    expect(versions).toContain('15.12.0');
+
+    const selected = selectWorkerScript(candidates);
+    expect(selected?.version).toBe('16.0.0');
+  });
+
   test('skips entries that are not version-named directories', () => {
     const cacheRoot = makeCacheRoot();
     makeVersionDir(cacheRoot, '13.12.0');

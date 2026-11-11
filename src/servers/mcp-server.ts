@@ -1459,7 +1459,9 @@ function detectMissingMarketplaceMarker(): void {
   const marketplaceCandidates = marketplaceDirectoryCandidates(home);
   const present = marketplaceCandidates.some(p => p && existsSync(p));
   const cacheCandidates = [
+    resolve(home, '.claude', 'plugins', 'cache', 'thedotmack', 'mempilot'),
     resolve(home, '.claude', 'plugins', 'cache', 'thedotmack', 'claude-mem'),
+    resolve(home, '.config', 'claude', 'plugins', 'cache', 'thedotmack', 'mempilot'),
     resolve(home, '.config', 'claude', 'plugins', 'cache', 'thedotmack', 'claude-mem'),
   ];
   const cachePresent = cacheCandidates.some(p => p && existsSync(p));

@@ -35,6 +35,8 @@ export function claudeSettingsPath(): string {
 }
 
 export function pluginCacheRootDirectory(): string {
+  const mempilotDir = join(pluginsDirectory(), 'cache', 'thedotmack', 'mempilot');
+  if (existsSync(mempilotDir)) return mempilotDir;
   return join(pluginsDirectory(), 'cache', 'thedotmack', 'claude-mem');
 }
 

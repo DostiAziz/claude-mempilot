@@ -416,4 +416,36 @@ describe('contextHandler SessionStart path', () => {
       includeAllSources = false;
     }
   });
+
+  it('injects live git repository state into SessionStart context', async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import('fs');
+    const { tmpdir } = await import('os');
+    const { join } = await import('path');
+    const { execSync } = await import('child_process');
+
+    const repoDir = mkdtempSync(join(tmpdir(), 'git-session-start-'));
+    try {
+      execSync('git init -b feature/awesome-agent', { cwd: repoDir, stdio: 'ignore' });
+      execSync('git config user.name "Test User"', { cwd: repoDir, stdio: 'ignore' });
+      execSync('git config user.email "test@example.com"', { cwd: repoDir, stdio: 'ignore' });
+      writeFileSync(join(repoDir, 'main.ts'), 'console.log("hello");\n');
+      execSync('git add main.ts', { cwd: repoDir, stdio: 'ignore' });
+      execSync('git commit -m "feat: agentic orchestrator"', { cwd: repoDir, stdio: 'ignore' });
+
+      const { contextHandler } = await import('../../../src/cli/handlers/context.js');
+      const result = await contextHandler.execute({
+        sessionId: 'session-git-check',
+        cwd: repoDir,
+        platform: 'antigravity-cli',
+      });
+
+      const context = result.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('# Repository State');
+      expect(context).toContain('Branch: feature/awesome-agent');
+      expect(context).toContain('feat: agentic orchestrator');
+      expect(context).toContain('context from worker');
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

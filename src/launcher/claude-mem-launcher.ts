@@ -112,6 +112,7 @@ function resolvePluginRootForLauncher(): string | null {
     if (environmentRoot) candidateRoots.push(environmentRoot);
   }
   candidateRoots.push(
+    ...listCacheVersionRootsDescending(join(claudeConfigDirectory, 'plugins', 'cache', 'thedotmack', 'mempilot')),
     ...listCacheVersionRootsDescending(join(claudeConfigDirectory, 'plugins', 'cache', 'thedotmack', 'claude-mem')),
   );
   candidateRoots.push(join(claudeConfigDirectory, 'plugins', 'marketplaces', 'thedotmack', 'plugin'));

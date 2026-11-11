@@ -35,6 +35,7 @@ import { serverSessionStartBudgetMs } from '../../shared/host-hook-limits.js';
 import { contextCacheKeys, fillContextPlaceholders, readContextCache } from '../../shared/context-cache.js';
 import { clearTimelinePending } from '../../shared/codex-compaction-gate.js';
 import { CONTEXT_OUTPUT_LIMIT } from '../../services/context/ContextBudget.js';
+import { renderGitStateSection } from '../../services/context/sections/GitStateRenderer.js';
 import {
   fetchTeamBrief,
   formatTeamBrief,
@@ -427,6 +428,25 @@ export const contextHandler: EventHandler = {
     }
 
     const platform = input.platform;
+    const gitStateSection = renderGitStateSection(cwd, context.primary, additionalContext);
+    if (gitStateSection) {
+      const recentContextIdx = additionalContext.search(/(?:^|\n)(?:#\s*)?\[[^\]]+\]\s*recent context/);
+      if (recentContextIdx !== -1) {
+        additionalContext = `${additionalContext.slice(0, recentContextIdx).trimEnd()}\n\n${gitStateSection}\n\n${additionalContext.slice(recentContextIdx).trimStart()}`;
+      } else {
+        additionalContext = [gitStateSection, additionalContext].filter(Boolean).join('\n\n');
+      }
+
+      if (coloredTimeline) {
+        const coloredRecentContextIdx = coloredTimeline.search(/(?:^|\n)(?:#\s*)?\[[^\]]+\]\s*recent context/);
+        if (coloredRecentContextIdx !== -1) {
+          coloredTimeline = `${coloredTimeline.slice(0, coloredRecentContextIdx).trimEnd()}\n\n${gitStateSection}\n\n${coloredTimeline.slice(coloredRecentContextIdx).trimStart()}`;
+        } else {
+          coloredTimeline = `${gitStateSection}\n\n${coloredTimeline}`;
+        }
+      }
+    }
+
     const teamSection = teamBriefRequest
       ? fitTeamBriefSection(
           teamBriefSection(await teamBriefRequest),
