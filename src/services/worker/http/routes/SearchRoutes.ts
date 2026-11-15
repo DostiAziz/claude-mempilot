@@ -37,9 +37,11 @@ interface ContextInjectRender {
   cacheable: boolean;
   readKeys?: string[];
 }
-import { buildWorkStateContextSection } from '../../../context/sections/WorkStateRenderer.js';
+import { buildWorkStateContextSection, WORK_STATE_SECTION_CHARACTER_LIMIT } from '../../../context/sections/WorkStateRenderer.js';
+import { readGitBranch, readMergedBranches } from '../../../context/sections/GitStateRenderer.js';
 import {
   renderBriefingExtensions,
+  renderBriefingExtensionsWithMeta,
   queryKnowledgeGraphFeatures,
   queryKnowledgeGraphDecisions,
   queryKnowledgeGraphTodos,
@@ -566,23 +568,41 @@ export class SearchRoutes extends BaseRouteHandler {
     // the human and goes without it, and so does a session whose host turned
     // work state off (CLAUDE_MEM_WORK_STATE_ENABLED=false, #4606).
     const settings = this.getCachedSettings();
+    const compactRaw = process.env.CLAUDE_MEM_CONTEXT_COMPACT ?? settings.CLAUDE_MEM_CONTEXT_COMPACT;
+    const compact = !full && String(compactRaw ?? 'true').toLowerCase() !== 'false';
     const workStateEnabled = isWorkStateEnabled(
       process.env.CLAUDE_MEM_WORK_STATE_ENABLED ?? settings.CLAUDE_MEM_WORK_STATE_ENABLED,
     );
     const workStateSection = forHuman || !workStateEnabled
       ? ''
-      : buildWorkStateContextSection(await this.readWorkStateEntries(projects), 'placeholders');
+      : buildWorkStateContextSection(
+          await this.readWorkStateEntries(projects),
+          'placeholders',
+          WORK_STATE_SECTION_CHARACTER_LIMIT,
+          { compact },
+        );
     const withWorkState = (text: string): string =>
       workStateSection && text ? `${workStateSection}\n\n${text}` : workStateSection || text;
 
     const briefingExtensionsRaw = process.env.CLAUDE_MEM_BRIEFING_EXTENSIONS ?? (settings as unknown as Record<string, unknown>).CLAUDE_MEM_BRIEFING_EXTENSIONS;
     const briefingExtensionsEnabled = String(briefingExtensionsRaw ?? 'true').toLowerCase() !== 'false';
     let briefingSection = '';
+    let distilledObservationIds: number[] = [];
+    let currentBranch: string | undefined;
     if (!forHuman && briefingExtensionsEnabled) {
       try {
         const rawDb = this.searchManager.getSessionStore()?.db;
         if (rawDb) {
-          briefingSection = renderBriefingExtensions(rawDb, projects);
+          const hasRealCwd = Boolean(request.cwd && fs.existsSync(request.cwd));
+          currentBranch = hasRealCwd ? (readGitBranch(request.cwd!) ?? undefined) : undefined;
+          const mergedBranches = hasRealCwd ? readMergedBranches(request.cwd!) : undefined;
+          const renderedBriefing = renderBriefingExtensionsWithMeta(rawDb, projects, {
+            compact,
+            currentBranch,
+            mergedBranches,
+          });
+          briefingSection = renderedBriefing.text;
+          distilledObservationIds = renderedBriefing.consumedObservationIds;
         }
       } catch {
         briefingSection = '';
@@ -628,6 +648,9 @@ export class SearchRoutes extends BaseRouteHandler {
       projects: projects,
       ...(platformSource ? { platformSource } : {}),
       full,
+      compact,
+      ...(currentBranch ? { currentBranch } : {}),
+      ...(distilledObservationIds.length > 0 ? { distilledObservationIds } : {}),
       // Beside the work-state section: room for what the hook appends after
       // this body once the install is in a team (the TeamBrain brief). Env
       // first, as the hook reads it.
@@ -636,6 +659,7 @@ export class SearchRoutes extends BaseRouteHandler {
         + teamBriefReserveChars({
           CLAUDE_MEM_TEAMBRAIN_URL: process.env.CLAUDE_MEM_TEAMBRAIN_URL ?? settings.CLAUDE_MEM_TEAMBRAIN_URL,
           CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED: process.env.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED ?? settings.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED,
+          CLAUDE_MEM_CONTEXT_COMPACT: compact ? 'true' : 'false',
         }),
       timePlaceholders: true,
       includePriorMessage: request.includePriorMessage,

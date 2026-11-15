@@ -22,6 +22,7 @@ import {
   prepareSummariesForTimeline,
   buildTimeline,
   getFullObservationIds,
+  condenseObservationsForCompact,
 } from './ObservationCompiler.js';
 import { renderHeader } from './sections/HeaderRenderer.js';
 import {
@@ -114,13 +115,24 @@ function buildContextOutput(
   cwd: string,
   sessionId: string | undefined,
   forHuman: boolean,
-  headerTime: string
+  headerTime: string,
+  compactMeta?: { collapsedCount: number; duplicateCounts?: ReadonlyMap<Observation['id'], number> },
 ): RenderedContext {
   const output: string[] = [];
 
   const economics = calculateTokenEconomics(observations);
+  const collapsedCount = compactMeta?.collapsedCount ?? 0;
 
-  output.push(...renderHeader(project, economics, config, forHuman, headerTime));
+  output.push(
+    ...renderHeader(
+      project,
+      economics,
+      config,
+      forHuman,
+      headerTime,
+      !forHuman && config.compact ? { shownCount: observations.length, collapsedCount } : undefined,
+    ),
+  );
 
   const displaySummaries = summaries.slice(0, config.sessionCount);
   const summariesForTimeline = prepareSummariesForTimeline(displaySummaries, summaries);
@@ -129,14 +141,18 @@ function buildContextOutput(
 
   const entries = forHuman ? buildHumanTimelineEntries(timeline, fullObservationIds, config, cwd) : undefined;
   const timelineStart = output.join('\n').length + 1;
-  output.push(...(entries ? renderHumanTimelineEntries(entries) : renderAgentTimeline(timeline, fullObservationIds, config)));
+  output.push(
+    ...(entries
+      ? renderHumanTimelineEntries(entries)
+      : renderAgentTimeline(timeline, fullObservationIds, config, compactMeta?.duplicateCounts)),
+  );
   const timelineEnd = output.join('\n').length;
 
   const mostRecentSummary = summaries[0];
   const mostRecentObservation = observations[0];
 
   if (shouldShowSummary(config, mostRecentSummary, mostRecentObservation)) {
-    output.push(...renderSummaryFields(mostRecentSummary, forHuman));
+    output.push(...renderSummaryFields(mostRecentSummary, forHuman, !forHuman && config.compact ? 350 : undefined));
   }
   const summaryEnd = output.join('\n').length;
 
@@ -144,7 +160,7 @@ function buildContextOutput(
   output.push(...renderPreviouslySection(priorMessages, forHuman));
   const previousEnd = output.join('\n').length;
 
-  output.push(...renderFooter(economics, config, forHuman));
+  output.push(...renderFooter(economics, config, forHuman, collapsedCount));
 
   return { text: output.join('\n').trimEnd(), timelineStart, timelineEnd, entries, summaryEnd, previousEnd };
 }
@@ -430,6 +446,7 @@ interface ContextScope {
 function resolveContextScope(input: ContextInput | undefined, configSnapshot?: ContextConfig): ContextScope {
   const config = configSnapshot ? { ...configSnapshot } : loadContextConfig();
   if (input?.includePriorMessage === false) config.showLastMessage = false;
+  if (input?.compact !== undefined) config.compact = input.compact;
   const cwd = input?.cwd ?? process.cwd();
   // Callers that name the projects (the worker route, the server-runtime hook)
   // need no lookup, and resolving a real cwd runs git on every render.
@@ -439,6 +456,7 @@ function resolveContextScope(input: ContextInput | undefined, configSnapshot?: C
   if (input?.full) {
     config.totalObservationCount = 999999;
     config.sessionCount = 999999;
+    config.compact = false;
   }
 
   const platformSource = input?.platformSource
@@ -469,17 +487,35 @@ export function renderContextFromRows(
     return { text: appendObserverHealthWarning(healthWarningForContext(input, forHuman), renderEmptyState(project, forHuman, headerTime)), stats: null };
   }
 
+  const useCompactAgent = Boolean(config.compact && !forHuman && !input?.full);
+  const condensed = useCompactAgent
+    ? condenseObservationsForCompact(observations, summaries, {
+        distilledObservationIds: input?.distilledObservationIds,
+      })
+    : null;
+  const effectiveObservations = condensed ? condensed.observations : observations;
+  const effectiveConfig = useCompactAgent
+    ? { ...config, sessionCount: Math.min(config.sessionCount, 5) }
+    : config;
+  const baseCollapsedCount = condensed ? condensed.collapsedCount : 0;
+  const duplicateCounts = condensed ? condensed.duplicateCounts : undefined;
+
   // `--full` is an explicit human request for everything; only the block that
   // has to survive a hook's 10,000-character delivery limit is fitted (#3802).
   return fitContextForDelivery(
-    observations,
+    effectiveObservations,
     summaries,
-    config,
+    effectiveConfig,
     // The model's form: selection is fitted on the model render, and the
     // terminal preview paints this same warning red after truncating (#4252).
     healthWarningForContext(input),
-    (items, cfg) =>
-      buildContextOutput(project, items, summaries, cfg, cwd, input?.session_id, false, headerTime).text,
+    (items, cfg) => {
+      const budgetDropped = effectiveObservations.length - items.length;
+      const compactMeta = useCompactAgent
+        ? { collapsedCount: baseCollapsedCount + budgetDropped, duplicateCounts }
+        : undefined;
+      return buildContextOutput(project, items, summaries, cfg, cwd, input?.session_id, false, headerTime, compactMeta).text;
+    },
     input?.full
       ? Number.POSITIVE_INFINITY
       : CONTEXT_OUTPUT_LIMIT - (input?.reserveChars ?? 0) - headerTimeReserveChars,

@@ -17,8 +17,17 @@ export function renderPreviouslySection(
 export function renderFooter(
   economics: TokenEconomics,
   config: ContextConfig,
-  forHuman: boolean
+  forHuman: boolean,
+  collapsedCount: number = 0,
 ): string[] {
+  if (!forHuman && config.compact) {
+    if (collapsedCount <= 0) return [];
+    return [
+      '',
+      `*${collapsedCount} older/duplicate observations collapsed; search with mem-search if needed.*`,
+    ];
+  }
+
   if (!shouldShowContextEconomics(config) || economics.totalDiscoveryTokens <= 0 || economics.savings <= 0) {
     return [];
   }

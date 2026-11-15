@@ -54,6 +54,31 @@ export interface ContextBudgetResult {
  * the timeline is mostly made of.
  */
 function reduceConfig(config: ContextConfig, observationCount: number): { config: ContextConfig; observationCount: number } | null {
+  if (config.compact) {
+    if (config.fullObservationCount > 0) {
+      return { config: { ...config, fullObservationCount: 0 }, observationCount };
+    }
+    if (config.showLastMessage) {
+      return { config: { ...config, showLastMessage: false }, observationCount };
+    }
+    if (observationCount > 8) {
+      return { config, observationCount: Math.max(8, Math.floor(observationCount / 2)) };
+    }
+    if (config.sessionCount > 3) {
+      return { config: { ...config, sessionCount: Math.max(3, Math.floor(config.sessionCount / 2)) }, observationCount };
+    }
+    if (config.showLastSummary) {
+      return { config: { ...config, showLastSummary: false }, observationCount };
+    }
+    if (observationCount > 1) {
+      return { config, observationCount: Math.floor(observationCount / 2) };
+    }
+    if (config.sessionCount > 0) {
+      return { config: { ...config, sessionCount: Math.floor(config.sessionCount / 2) }, observationCount };
+    }
+    return null;
+  }
+
   if (config.fullObservationCount > 0) {
     return { config: { ...config, fullObservationCount: 0 }, observationCount };
   }

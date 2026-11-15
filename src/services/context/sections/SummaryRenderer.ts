@@ -32,24 +32,32 @@ export function shouldShowSummary(
   return true;
 }
 
+function clipSummaryField(value: string | null, maxChars?: number): string | null {
+  if (!value || !maxChars || value.length <= maxChars) return value;
+  if (maxChars <= 1) return '…';
+  return `${value.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
 export function renderSummaryFields(
   summary: SessionSummary,
-  forHuman: boolean
+  forHuman: boolean,
+  maxFieldChars?: number,
 ): string[] {
   const output: string[] = [];
+  const fields: Array<[string, string | null, string]> = [
+    ['Investigated', clipSummaryField(summary.investigated, maxFieldChars), colors.blue],
+    ['Learned', clipSummaryField(summary.learned, maxFieldChars), colors.yellow],
+    ['Completed', clipSummaryField(summary.completed, maxFieldChars), colors.green],
+    ['Next Steps', clipSummaryField(summary.next_steps, maxFieldChars), colors.magenta],
+    ['Notes', clipSummaryField(summary.notes ?? null, maxFieldChars), colors.cyan],
+  ];
 
-  if (forHuman) {
-    output.push(...Human.renderHumanSummaryField('Investigated', summary.investigated, colors.blue));
-    output.push(...Human.renderHumanSummaryField('Learned', summary.learned, colors.yellow));
-    output.push(...Human.renderHumanSummaryField('Completed', summary.completed, colors.green));
-    output.push(...Human.renderHumanSummaryField('Next Steps', summary.next_steps, colors.magenta));
-    output.push(...Human.renderHumanSummaryField('Notes', summary.notes ?? null, colors.cyan));
-  } else {
-    output.push(...Agent.renderAgentSummaryField('Investigated', summary.investigated));
-    output.push(...Agent.renderAgentSummaryField('Learned', summary.learned));
-    output.push(...Agent.renderAgentSummaryField('Completed', summary.completed));
-    output.push(...Agent.renderAgentSummaryField('Next Steps', summary.next_steps));
-    output.push(...Agent.renderAgentSummaryField('Notes', summary.notes ?? null));
+  for (const [label, value, color] of fields) {
+    if (forHuman) {
+      output.push(...Human.renderHumanSummaryField(label, value, color));
+    } else {
+      output.push(...Agent.renderAgentSummaryField(label, value));
+    }
   }
 
   return output;

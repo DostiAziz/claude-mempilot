@@ -35,7 +35,7 @@ import { serverSessionStartBudgetMs } from '../../shared/host-hook-limits.js';
 import { contextCacheKeys, fillContextPlaceholders, readContextCache } from '../../shared/context-cache.js';
 import { clearTimelinePending } from '../../shared/codex-compaction-gate.js';
 import { CONTEXT_OUTPUT_LIMIT } from '../../services/context/ContextBudget.js';
-import { renderGitStateSection } from '../../services/context/sections/GitStateRenderer.js';
+import { readGitBranch, renderGitStateSection } from '../../services/context/sections/GitStateRenderer.js';
 import {
   fetchTeamBrief,
   formatTeamBrief,
@@ -254,7 +254,10 @@ export const contextHandler: EventHandler = {
     const port = getWorkerPort();
 
     const settings = loadFromFileOnce();
-    const memoryInstructions = settings.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED === 'false' ? '' : memoryInstructionsForRuntime(selectRuntime());
+    const compactContext = settings.CLAUDE_MEM_CONTEXT_COMPACT !== 'false';
+    const memoryInstructions = settings.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED === 'false'
+      ? ''
+      : memoryInstructionsForRuntime(selectRuntime(), { compact: compactContext });
     emptyResult.hookSpecificOutput!.additionalContext = memoryInstructions;
 
     // TeamBrain brief: a per-session notice, never part of the cacheable
@@ -302,6 +305,7 @@ export const contextHandler: EventHandler = {
             cwd,
             projects: scopeProjects,
             ...(platformSourceParam ? { platformSource: normalizedPlatformSource } : {}),
+            compact: compactContext,
             reserveChars: teamBriefReserveChars(settings),
           },
           showTerminalOutput && input.platform === 'claude-code',
@@ -316,11 +320,24 @@ export const contextHandler: EventHandler = {
     // A cached block never carries the prior reply, so with "Include last
     // message" on it is read only when the worker cannot answer.
     const cacheNowEpochMs = Date.now();
-    const readCachedRender = (colors: boolean): string | null => {
+    const readCachedRender = (colors: boolean, allowBranchMismatch: boolean = false): string | null => {
       if (serverRuntime) return null;
       const keys = contextCacheKeys(scopeProjects, platformSourceParam ? normalizedPlatformSource : undefined, colors, cwd);
       const cached = readContextCache(keys, cacheNowEpochMs);
       if (!cached) return null;
+      if (!colors && !allowBranchMismatch) {
+        const cachedBranchMatch = cached.body.match(/^## Active feature: F#\d+[^\n]*\(`([^`]+)`/m);
+        if (cachedBranchMatch) {
+          const liveBranch = readGitBranch(cwd);
+          if (liveBranch && cachedBranchMatch[1] !== liveBranch) {
+            logger.debug('HOOK', 'Skipping stale context cache after branch switch', {
+              cachedBranch: cachedBranchMatch[1],
+              liveBranch,
+            });
+            return null;
+          }
+        }
+      }
       logger.debug('HOOK', 'SessionStart context served from the context cache', {
         colors,
         renderedAgoMs: cacheNowEpochMs - cached.renderedAtEpochMs,
@@ -339,7 +356,7 @@ export const contextHandler: EventHandler = {
       ? serverRender.model
       : cachedModelContext ?? await executeWithWorkerFallback<string>(apiPath, 'GET', undefined, workerOptions);
     if (showLastMessage && isWorkerFallback(contextResult)) {
-      const cachedFallback = readCachedRender(false);
+      const cachedFallback = readCachedRender(false, true);
       if (cachedFallback !== null) {
         contextResult = cachedFallback;
         workerOutageNotice = await consumeWorkerOutageNotice(input.sessionId);
@@ -362,6 +379,40 @@ export const contextHandler: EventHandler = {
       logger.warn('HOOK', 'Context response was not a string', { type: typeof contextResult });
       emptyResult.workStateTelemetry = 'unknown';
       return emptyResult;
+    }
+
+    let coloredTimeline = '';
+    if (showTerminalOutput) {
+      const colors = input.platform === 'claude-code';
+      const colorResult = serverRender
+        ? serverRender.terminal
+        : (showLastMessage ? null : readCachedRender(colors))
+          ?? await executeWithWorkerFallback<string>(colorApiPath, 'GET', undefined, workerOptions);
+      if (!isWorkerFallback(colorResult) && typeof colorResult === 'string') {
+        coloredTimeline = colorResult.trim();
+      } else if (showLastMessage && isWorkerFallback(colorResult)) {
+        coloredTimeline = readCachedRender(colors)?.trim() ?? '';
+      }
+    }
+
+    const platform = input.platform;
+    const gitStateSection = renderGitStateSection(cwd, context.primary, additionalContext);
+    if (gitStateSection) {
+      const recentContextIdx = additionalContext.search(/(?:^|\n)(?:#\s*)?\[[^\]]+\]\s*recent context/);
+      if (recentContextIdx !== -1) {
+        additionalContext = `${additionalContext.slice(0, recentContextIdx).trimEnd()}\n\n${gitStateSection}\n\n${additionalContext.slice(recentContextIdx).trimStart()}`;
+      } else {
+        additionalContext = [gitStateSection, additionalContext].filter(Boolean).join('\n\n');
+      }
+
+      if (coloredTimeline) {
+        const coloredRecentContextIdx = coloredTimeline.search(/(?:^|\n)(?:#\s*)?\[[^\]]+\]\s*recent context/);
+        if (coloredRecentContextIdx !== -1) {
+          coloredTimeline = `${coloredTimeline.slice(0, coloredRecentContextIdx).trimEnd()}\n\n${gitStateSection}\n\n${coloredTimeline.slice(coloredRecentContextIdx).trimStart()}`;
+        } else {
+          coloredTimeline = `${gitStateSection}\n\n${coloredTimeline}`;
+        }
+      }
     }
 
     // Issue #2215: surface stale OAuth token marker as a session-start hint.
@@ -411,40 +462,6 @@ export const contextHandler: EventHandler = {
         ? `${fallbackNotice}\n\n${additionalContext}`
         : fallbackNotice;
       markProFallbackNoticeShown();
-    }
-
-    let coloredTimeline = '';
-    if (showTerminalOutput) {
-      const colors = input.platform === 'claude-code';
-      const colorResult = serverRender
-        ? serverRender.terminal
-        : (showLastMessage ? null : readCachedRender(colors))
-          ?? await executeWithWorkerFallback<string>(colorApiPath, 'GET', undefined, workerOptions);
-      if (!isWorkerFallback(colorResult) && typeof colorResult === 'string') {
-        coloredTimeline = colorResult.trim();
-      } else if (showLastMessage && isWorkerFallback(colorResult)) {
-        coloredTimeline = readCachedRender(colors)?.trim() ?? '';
-      }
-    }
-
-    const platform = input.platform;
-    const gitStateSection = renderGitStateSection(cwd, context.primary, additionalContext);
-    if (gitStateSection) {
-      const recentContextIdx = additionalContext.search(/(?:^|\n)(?:#\s*)?\[[^\]]+\]\s*recent context/);
-      if (recentContextIdx !== -1) {
-        additionalContext = `${additionalContext.slice(0, recentContextIdx).trimEnd()}\n\n${gitStateSection}\n\n${additionalContext.slice(recentContextIdx).trimStart()}`;
-      } else {
-        additionalContext = [gitStateSection, additionalContext].filter(Boolean).join('\n\n');
-      }
-
-      if (coloredTimeline) {
-        const coloredRecentContextIdx = coloredTimeline.search(/(?:^|\n)(?:#\s*)?\[[^\]]+\]\s*recent context/);
-        if (coloredRecentContextIdx !== -1) {
-          coloredTimeline = `${coloredTimeline.slice(0, coloredRecentContextIdx).trimEnd()}\n\n${gitStateSection}\n\n${coloredTimeline.slice(coloredRecentContextIdx).trimStart()}`;
-        } else {
-          coloredTimeline = `${gitStateSection}\n\n${coloredTimeline}`;
-        }
-      }
     }
 
     const teamSection = teamBriefRequest

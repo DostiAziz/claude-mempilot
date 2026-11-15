@@ -34,7 +34,10 @@ import { resolveConfigDirProfileKey } from '../../../../src/shared/EnvManager.js
 import { getProjectContext } from '../../../../src/utils/project-name.js';
 import { buildWorkStateContextSection } from '../../../../src/services/context/sections/WorkStateRenderer.js';
 import { TEAM_BRIEF_RESERVE_CHARS } from '../../../../src/shared/teambrain.js';
-import { MEMORY_PLUGIN_INSTRUCTIONS } from '../../../../src/shared/memory-instructions.js';
+import {
+  MEMORY_PLUGIN_INSTRUCTIONS,
+  memoryInstructionsForRuntime,
+} from '../../../../src/shared/memory-instructions.js';
 
 // The route reads the ledger from paths.dataDir() (CLAUDE_MEM_DATA_DIR, set to a
 // per-run temp dir by tests/preload.ts), so write it there for the health case.
@@ -42,8 +45,9 @@ const observerHealthPath = join(realPaths.paths.dataDir(), OBSERVER_HEALTH_FILEN
 
 let loggerSpies: ReturnType<typeof spyOn>[] = [];
 
-// What every response leads with while nothing has been written: the rule, then "Nothing open yet."
-const EMPTY_WORK_STATE_SECTION = buildWorkStateContextSection([], 0);
+// What every response leads with while nothing has been written (compact default).
+const EMPTY_WORK_STATE_SECTION = buildWorkStateContextSection([], 0, undefined, { compact: true });
+const COMPACT_MEMORY_INSTRUCTIONS = memoryInstructionsForRuntime('worker', { compact: true });
 const workStateEntriesStub = mock((): any[] => []);
 
 interface MockRes {
@@ -114,6 +118,7 @@ describe('SearchRoutes Welcome Hint', () => {
     loggerSpies.forEach(spy => spy.mockRestore());
     delete process.env.CLAUDE_MEM_WELCOME_HINT_ENABLED;
     delete process.env.CLAUDE_MEM_WORK_STATE_ENABLED;
+    delete process.env.CLAUDE_MEM_CONTEXT_COMPACT;
     delete process.env.CLAUDE_MEM_WORKER_PORT;
     if (existsSync(observerHealthPath)) rmSync(observerHealthPath, { force: true });
   });
@@ -452,13 +457,13 @@ describe('SearchRoutes Welcome Hint', () => {
 
       expect(workStateEntriesStub).toHaveBeenCalledWith(['/path/parent', '/path/worktree']);
       const body = (res.send as any).mock.calls[0][0] as string;
-      expect(body).toStartWith('# Work state: your to-do lists and working state');
+      expect(body).toStartWith('# Work state\n');
       expect(body).toContain('\n\nStill open:\n- release: version=13.25.3, status=active, updated 1 minute ago\n  - [todo] publish, updated 1 minute ago');
       expect(body).toEndWith('\n\nCONTEXT_FROM_GENERATOR');
       // The budget is reserved for the section as rendered with its time
       // placeholders (cacheable form), which are never shorter than the filled text.
       const renderedEntries = (workStateEntriesStub.mock.results[0] as { value: any[] }).value;
-      const placeholderSectionLength = buildWorkStateContextSection(renderedEntries, 'placeholders').length;
+      const placeholderSectionLength = buildWorkStateContextSection(renderedEntries, 'placeholders', undefined, { compact: true }).length;
       const filledSectionLength = body.length - '\n\nCONTEXT_FROM_GENERATOR'.length;
       expect(placeholderSectionLength).toBeGreaterThanOrEqual(filledSectionLength);
       expect(generateContextStub).toHaveBeenCalledWith(expect.objectContaining({ reserveChars: placeholderSectionLength + 2 }), false, expect.objectContaining({ execution: 'inline' }));
@@ -473,7 +478,7 @@ describe('SearchRoutes Welcome Hint', () => {
       await new Promise(resolve => setImmediate(resolve));
 
       const body = (res.send as any).mock.calls[0][0] as string;
-      expect(body).toStartWith('# Work state: your to-do lists and working state');
+      expect(body).toStartWith('# Work state\n');
       expect(body).toContain('  - [todo] publish');
       expect(body.indexOf('Still open:')).toBeLessThan(body.indexOf('# mempilot status'));
     });
@@ -513,10 +518,19 @@ describe('SearchRoutes Welcome Hint', () => {
         process.env.CLAUDE_MEM_TEAMBRAIN_URL = 'https://cmem.ai';
         await render();
         expect(generateContextStub).toHaveBeenCalledWith(
+          expect.objectContaining({ reserveChars: TEAM_BRIEF_RESERVE_CHARS + COMPACT_MEMORY_INSTRUCTIONS.length + 2 }),
+          false,
+          expect.objectContaining({ execution: 'inline' }),
+        );
+
+        process.env.CLAUDE_MEM_CONTEXT_COMPACT = 'false';
+        await render();
+        expect(generateContextStub).toHaveBeenCalledWith(
           expect.objectContaining({ reserveChars: TEAM_BRIEF_RESERVE_CHARS + MEMORY_PLUGIN_INSTRUCTIONS.length + 2 }),
           false,
           expect.objectContaining({ execution: 'inline' }),
         );
+        delete process.env.CLAUDE_MEM_CONTEXT_COMPACT;
 
         process.env.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED = 'false';
         await render();
@@ -524,6 +538,7 @@ describe('SearchRoutes Welcome Hint', () => {
       } finally {
         delete process.env.CLAUDE_MEM_TEAMBRAIN_URL;
         delete process.env.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED;
+        delete process.env.CLAUDE_MEM_CONTEXT_COMPACT;
       }
     });
 
@@ -542,7 +557,11 @@ describe('SearchRoutes Welcome Hint', () => {
       };
       delete process.env.CLAUDE_MEM_TEAMBRAIN_URL;
       delete process.env.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED;
+      expect((await reserved()).reserveChars).toBe(COMPACT_MEMORY_INSTRUCTIONS.length + 2);
+
+      process.env.CLAUDE_MEM_CONTEXT_COMPACT = 'false';
       expect((await reserved()).reserveChars).toBe(MEMORY_PLUGIN_INSTRUCTIONS.length + 2);
+      delete process.env.CLAUDE_MEM_CONTEXT_COMPACT;
 
       process.env.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED = 'false';
       expect((await reserved()).reserveChars).toBe(0);

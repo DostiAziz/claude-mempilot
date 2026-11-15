@@ -32,6 +32,12 @@ export interface ContextInput {
    * The fitter's limit shrinks by what the placeholder can grow by.
    */
   timePlaceholders?: boolean;
+  /** Compact SessionStart rendering (omits vanity boilerplate, collapses older/duplicate observations). */
+  compact?: boolean;
+  /** Current git branch name for branch-prioritized briefing. */
+  currentBranch?: string;
+  /** Observation IDs already represented in active branch distill (skipped from raw timeline). */
+  distilledObservationIds?: Array<number | string>;
   [key: string]: any;
 }
 
@@ -65,6 +71,12 @@ export interface ContextConfig {
    * observation_search. Defaults to true (full id shown) when omitted.
    */
   fetchByIdSupported?: boolean;
+
+  /**
+   * Compact SessionStart mode: keeps top summary, removes vanity boilerplate,
+   * collapses older/duplicate observations, and prioritizes high-signal entries.
+   */
+  compact?: boolean;
 }
 
 export interface Observation {

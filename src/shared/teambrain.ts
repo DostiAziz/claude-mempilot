@@ -16,7 +16,11 @@
 import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { paths } from './paths.js';
-import { MEMORY_PLUGIN_INSTRUCTIONS } from './memory-instructions.js';
+import {
+  COMPACT_SERVER_INSTRUCTIONS,
+  COMPACT_WORKER_INSTRUCTIONS,
+  MEMORY_PLUGIN_INSTRUCTIONS,
+} from './memory-instructions.js';
 import { clipUtf16, relayedBlock, relayedLine } from './relayed-text.js';
 import type { SettingsDefaults } from './SettingsDefaultsManager.js';
 import { logger } from '../utils/logger.js';
@@ -76,10 +80,17 @@ export function teamBrainConnection(settings: Partial<TeamBrainSettings>): TeamB
  * routinely cut to fit.
  */
 export function teamBriefReserveChars(
-  settings: Partial<TeamBrainSettings> & { CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED?: string },
+  settings: Partial<TeamBrainSettings> & {
+    CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED?: string;
+    CLAUDE_MEM_CONTEXT_COMPACT?: string;
+  },
 ): number {
   const brief = teamBrainConnection(settings) ? TEAM_BRIEF_RESERVE_CHARS : 0;
-  const instructions = settings.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED === 'false' ? 0 : MEMORY_PLUGIN_INSTRUCTIONS.length + 2;
+  const compactInstructionsLen = Math.max(COMPACT_WORKER_INSTRUCTIONS.length, COMPACT_SERVER_INSTRUCTIONS.length);
+  const instructionsLen = settings.CLAUDE_MEM_CONTEXT_COMPACT === 'true'
+    ? compactInstructionsLen
+    : MEMORY_PLUGIN_INSTRUCTIONS.length;
+  const instructions = settings.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED === 'false' ? 0 : instructionsLen + 2;
   return brief + instructions;
 }
 

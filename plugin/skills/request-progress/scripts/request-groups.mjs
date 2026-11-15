@@ -991,6 +991,10 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_REINFORCE_ALPHA: "0",
         // ACT-R reinforcement weight for SessionStart ranking. 0 = off (the N most recent observations, unchanged); >0 lets re-confirmed older observations climb into the window
         CLAUDE_MEM_CONTEXT_SHOW_TERMINAL_OUTPUT: "true",
+        CLAUDE_MEM_CONTEXT_COMPACT: "true",
+        // 'true' = summarized, branch-prioritized, deduplicated SessionStart context; 'false' = legacy verbose layout
+        CLAUDE_MEM_BRIEFING_EXTENSIONS: "true",
+        // 'true' = include Knowledge Graph feature/decision/todo briefing extensions at SessionStart
         CLAUDE_MEM_WELCOME_HINT_ENABLED: "true",
         CLAUDE_MEM_WORK_STATE_ENABLED: "true",
         // 'false' = no work-state section at SessionStart and no work_state_* MCP tools, for hosts that track work their own way

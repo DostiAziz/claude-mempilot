@@ -25,6 +25,31 @@ export function renderAgentHeader(project: string, headerTime: string = formatHe
   ];
 }
 
+/**
+ * Compact header for agent SessionStart context: replaces the full mode line,
+ * 10-emoji legend, and token-savings vanity stats with two scannable lines.
+ */
+export function renderAgentCompactHeader(
+  project: string,
+  headerTime: string = formatHeaderDateTime(),
+  fetchByIdSupported: boolean = true,
+  stats?: { shown: number; collapsed: number },
+): string[] {
+  const modeId = ModeManager.getInstance().getActiveModeId();
+  const detailHint = fetchByIdSupported
+    ? 'get_observations([IDs]) | mem-search skill'
+    : 'observation_search by title';
+  const countPart = stats
+    ? `${stats.shown} obs${stats.collapsed > 0 ? ` (${stats.collapsed} collapsed)` : ''}`
+    : '';
+  const metaParts = [countPart, `Details: ${detailHint}`].filter(Boolean);
+  return [
+    `# [${project}] recent context (${modeId}), ${headerTime}`,
+    metaParts.join(' | '),
+    ''
+  ];
+}
+
 export function renderAgentLegend(fetchByIdSupported: boolean = true): string[] {
   const mode = ModeManager.getInstance().getActiveMode();
   const typeLegendItems = mode.observation_types.map(t => `${t.emoji}${t.id}`).join(' ');
@@ -82,14 +107,16 @@ function compactTime(time: string): string {
 export function renderAgentTableRow(
   obs: Observation,
   timeDisplay: string,
-  config: ContextConfig
+  config: ContextConfig,
+  duplicateCount?: number,
 ): string {
   const title = obs.title || 'Untitled';
   const icon = ModeManager.getInstance().getTypeIcon(obs.type);
   const time = timeDisplay ? compactTime(timeDisplay) : '"';
   const refId = formatContextReferenceId(obs.id, config);
+  const dupSuffix = duplicateCount && duplicateCount > 1 ? ` (×${duplicateCount})` : '';
 
-  return `${refId} ${time} ${icon} ${title}`;
+  return `${refId} ${time} ${icon} ${title}${dupSuffix}`;
 }
 
 export function renderAgentFullObservation(

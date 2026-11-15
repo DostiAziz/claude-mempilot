@@ -7,6 +7,7 @@ import { stripSystemReminderBlocks } from '../../utils/tag-stripping.js';
 import { CLAUDE_CONFIG_DIR } from '../../shared/paths.js';
 import { mainAgentRowSql } from '../../shared/subagent-predicate.js';
 import { poolSize, rankByStrength } from '../reinforcement/rank.js';
+import { normalizeTitle } from '../dedup/normalize.js';
 import type {
   ContextConfig,
   LocalObservation,
@@ -433,4 +434,115 @@ export function getFullObservationIds(observations: Observation[], count: number
       .slice(0, count)
       .map(obs => obs.id)
   );
+}
+
+const COMPACT_HIGH_SIGNAL_TYPES = new Set([
+  'security_alert',
+  'bugfix',
+  'feature',
+  'decision',
+  'security_note',
+]);
+
+const COMPACT_MAX_OBSERVATIONS_DEFAULT = 15;
+
+/** Result of condensing raw observations for compact SessionStart injection. */
+export interface CondensedObservationsResult {
+  observations: Observation[];
+  collapsedCount: number;
+  duplicateCounts: Map<Observation['id'], number>;
+}
+
+/**
+ * Condense newest-first observations for compact SessionStart delivery by:
+ * 1. Dropping observations already summarized in the active feature distill
+ *    (keeping up to 3 newest as fallback if no session summaries exist).
+ * 2. Collapsing non-critical observations belonging to older summarized sessions.
+ * 3. Deduplicating consecutive/repeated normalized titles into `(×N)` counts.
+ * 4. Capping remaining entries while prioritizing high-signal types.
+ */
+export function condenseObservationsForCompact(
+  observations: Observation[],
+  summaries: SessionSummary[],
+  options: {
+    distilledObservationIds?: ReadonlyArray<number | string>;
+    maxObservations?: number;
+  } = {},
+): CondensedObservationsResult {
+  const maxObservations = Math.max(1, options.maxObservations ?? COMPACT_MAX_OBSERVATIONS_DEFAULT);
+  const distilledSet = new Set((options.distilledObservationIds ?? []).map(String));
+
+  let working = distilledSet.size > 0
+    ? observations.filter(obs => !distilledSet.has(String(obs.id)))
+    : observations;
+
+  if (distilledSet.size > 0 && working.length < 3 && summaries.length === 0 && observations.length > working.length) {
+    const fallbackIds = new Set(observations.slice(0, 3).map(obs => String(obs.id)));
+    working = observations.filter(obs => !distilledSet.has(String(obs.id)) || fallbackIds.has(String(obs.id)));
+  }
+
+  let collapsedCount = 0;
+
+  const olderSummarizedSessionIds = new Set(
+    summaries
+      .slice(1)
+      .map(summary => summary.memory_session_id)
+      .filter((id): id is string => Boolean(id)),
+  );
+
+  if (olderSummarizedSessionIds.size > 0) {
+    const afterSessionCollapse: Observation[] = [];
+    for (const obs of working) {
+      const isCritical = obs.type === 'decision' || obs.type === 'security_alert';
+      if (!isCritical && olderSummarizedSessionIds.has(obs.memory_session_id)) {
+        collapsedCount += 1;
+      } else {
+        afterSessionCollapse.push(obs);
+      }
+    }
+    working = afterSessionCollapse;
+  }
+
+  const deduped: Observation[] = [];
+  const seenByNormTitle = new Map<string, { obsId: Observation['id']; count: number }>();
+  for (const obs of working) {
+    const norm = normalizeTitle(obs.title);
+    if (!norm) {
+      deduped.push(obs);
+      continue;
+    }
+    const existing = seenByNormTitle.get(norm);
+    if (!existing) {
+      seenByNormTitle.set(norm, { obsId: obs.id, count: 1 });
+      deduped.push(obs);
+    } else {
+      existing.count += 1;
+      collapsedCount += 1;
+    }
+  }
+
+  const duplicateCounts = new Map<Observation['id'], number>();
+  for (const entry of seenByNormTitle.values()) {
+    if (entry.count > 1) {
+      duplicateCounts.set(entry.obsId, entry.count);
+    }
+  }
+
+  if (deduped.length <= maxObservations) {
+    return { observations: deduped, collapsedCount, duplicateCounts };
+  }
+
+  const selectedIndices = new Set<number>();
+  for (let i = 0; i < deduped.length && selectedIndices.size < maxObservations; i++) {
+    if (COMPACT_HIGH_SIGNAL_TYPES.has(deduped[i].type)) {
+      selectedIndices.add(i);
+    }
+  }
+  for (let i = 0; i < deduped.length && selectedIndices.size < maxObservations; i++) {
+    selectedIndices.add(i);
+  }
+
+  collapsedCount += deduped.length - selectedIndices.size;
+  const finalObservations = deduped.filter((_, index) => selectedIndices.has(index));
+  return { observations: finalObservations, collapsedCount, duplicateCounts };
 }

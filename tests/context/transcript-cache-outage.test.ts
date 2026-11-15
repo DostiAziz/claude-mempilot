@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { memoryInstructionsForRuntime } from '../../src/shared/memory-instructions.js';
-const MEMORY_PLUGIN_INSTRUCTIONS = memoryInstructionsForRuntime('worker');
+const MEMORY_PLUGIN_INSTRUCTIONS = memoryInstructionsForRuntime('worker', { compact: true });
 
 // Real handler/worker HTTP/cache files. Autostart is disabled before imports;
 // the only listening endpoint is this child-owned loopback Express fixture.

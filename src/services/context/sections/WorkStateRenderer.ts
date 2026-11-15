@@ -14,8 +14,14 @@ export type WorkStateClock = number | 'placeholders';
 
 /** Keeps the section small enough to leave most of the 10K hook budget to memory. */
 export const WORK_STATE_SECTION_CHARACTER_LIMIT = 3_000;
+export const WORK_STATE_COMPACT_CHARACTER_LIMIT = 1_500;
 
 const CLOSED_STATUSES = new Set(['done', 'dropped']);
+
+export const WORK_STATE_COMPACT_RULE =
+  '# Work state\nTrack tasks/state with `work_state_write` (`work_state_read` with `includeClosed=true` for closed); attach files/URLs via `work_product`.';
+
+export const WORK_STATE_COMPACT_EMPTY = '# Work state: none open (`work_state_write` to track tasks).';
 
 export const WORK_STATE_RULE = [
   '# Work state: your to-do lists and working state',
@@ -142,10 +148,18 @@ export function buildWorkStateContextSection(
   entries: WorkStateEntry[],
   nowEpoch: WorkStateClock,
   characterLimit: number = WORK_STATE_SECTION_CHARACTER_LIMIT,
+  options: { compact?: boolean } = {},
 ): string {
   // Goals lists (owner-goals and its past months), My Rules and My Focus show in My Work; their quotes would fill this section.
   // Approved rules reach agents through ~/.claude-mem/MY-RULES.md instead.
   const openLines = renderWorkStateLines(entries.filter(entry => !isOwnerGoalsList(entry.list_name) && !isMyRulesList(entry.list_name) && !isMyFocusList(entry.list_name)), nowEpoch);
+  if (options.compact) {
+    if (openLines.length === 0) {
+      return WORK_STATE_COMPACT_EMPTY;
+    }
+    const compactLimit = Math.min(characterLimit, WORK_STATE_COMPACT_CHARACTER_LIMIT);
+    return fitWorkStateLines(`${WORK_STATE_COMPACT_RULE}\n\nStill open:`, openLines, compactLimit);
+  }
   if (openLines.length === 0) {
     return `${WORK_STATE_RULE}\n\nNothing open yet.`;
   }

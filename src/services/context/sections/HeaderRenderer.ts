@@ -22,11 +22,21 @@ export function renderHeader(
   config: ContextConfig,
   forHuman: boolean,
   /** The header's date and time; a placeholder when the block is cached (context-cache.ts). */
-  headerTime?: string
+  headerTime?: string,
+  compactMeta?: { shownCount: number; collapsedCount: number },
 ): string[] {
   const output: string[] = [];
   const fetchByIdSupported = config.fetchByIdSupported !== false;
   const projectDisplay = projectHeaderLabel(project);
+
+  if (!forHuman && config.compact) {
+    return Agent.renderAgentCompactHeader(
+      projectDisplay,
+      headerTime,
+      fetchByIdSupported,
+      compactMeta ? { shown: compactMeta.shownCount, collapsed: compactMeta.collapsedCount } : undefined,
+    );
+  }
 
   if (forHuman) {
     output.push(...Human.renderHumanHeader(projectDisplay, headerTime));

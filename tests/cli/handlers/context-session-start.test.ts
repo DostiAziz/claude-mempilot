@@ -29,6 +29,7 @@ let proFallbackAt = '';
 let openRouterBaseUrl = '';
 let staleReason: string | null = null;
 let memoryInstructions: string | undefined = 'false';
+let contextCompact: string | undefined;
 const outageNoticeRequests: Array<string | undefined> = [];
 
 mock.module('../../../src/shared/hook-settings.js', () => ({
@@ -42,6 +43,7 @@ mock.module('../../../src/shared/hook-settings.js', () => ({
     CLAUDE_MEM_PRO_FALLBACK_AT: proFallbackAt,
     CLAUDE_MEM_OPENROUTER_BASE_URL: openRouterBaseUrl,
     CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED: memoryInstructions,
+    ...(contextCompact !== undefined ? { CLAUDE_MEM_CONTEXT_COMPACT: contextCompact } : {}),
   }),
 }));
 
@@ -87,6 +89,7 @@ beforeEach(() => {
   openRouterBaseUrl = '';
   staleReason = null;
   memoryInstructions = 'false';
+  contextCompact = undefined;
 });
 
 describe('contextHandler SessionStart path', () => {
@@ -169,17 +172,23 @@ describe('contextHandler SessionStart path', () => {
     const input = { sessionId: 'memory-instructions', cwd: '/tmp/repo', platform: 'codex' };
     const result = await contextHandler.execute(input);
     expect(result.hookSpecificOutput?.additionalContext).toContain('context from worker');
-    expect(result.hookSpecificOutput?.additionalContext).toContain('save_memory tool is available');
-    expect(result.hookSpecificOutput?.additionalContext).toContain('concise purpose-specific text');
-    expect(result.hookSpecificOutput?.additionalContext).toContain('internal metadata out of model context');
-    expect(result.hookSpecificOutput?.additionalContext).toContain('observation_add for the selected server project');
-    expect(result.hookSpecificOutput?.additionalContext).toContain('save_memory is local-worker only');
-    expect(result.hookSpecificOutput?.additionalContext).toContain('hosted read-only connector');
+    expect(result.hookSpecificOutput?.additionalContext).toContain('save_memory({text, title, project})');
+    expect(result.hookSpecificOutput?.additionalContext).toContain('work_state_write');
+    expect(result.hookSpecificOutput?.additionalContext).toContain('code_graph_impact');
     workerUnreachable = true;
     try {
       const fallback = await contextHandler.execute(input);
-      expect(fallback.hookSpecificOutput?.additionalContext).toContain('save_memory tool is available');
+      expect(fallback.hookSpecificOutput?.additionalContext).toContain('save_memory({text, title, project})');
     } finally { workerUnreachable = false; }
+
+    contextCompact = 'false';
+    const fullResult = await contextHandler.execute(input);
+    expect(fullResult.hookSpecificOutput?.additionalContext).toContain('save_memory tool is available');
+    expect(fullResult.hookSpecificOutput?.additionalContext).toContain('concise purpose-specific text');
+    expect(fullResult.hookSpecificOutput?.additionalContext).toContain('internal metadata out of model context');
+    expect(fullResult.hookSpecificOutput?.additionalContext).toContain('observation_add for the selected server project');
+    expect(fullResult.hookSpecificOutput?.additionalContext).toContain('save_memory is local-worker only');
+    expect(fullResult.hookSpecificOutput?.additionalContext).toContain('hosted read-only connector');
   });
   it('skips the model and terminal timeline on Claude resume before contacting the worker', async () => {
     calls.length = 0;

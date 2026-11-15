@@ -50,6 +50,7 @@ function generate(count: number, options: { narrative?: boolean; messageLength?:
       CLAUDE_MEM_CONTEXT_SHOW_LAST_MESSAGE: options.messageLength ? 'true' : 'false',
       CLAUDE_MEM_CONTEXT_SHOW_READ_TOKENS: 'true',
       CLAUDE_MEM_CONTEXT_SHOW_WORK_TOKENS: 'true',
+      CLAUDE_MEM_CONTEXT_COMPACT: 'false',
     }));
     const child = Bun.spawnSync([process.execPath, '-e', script], {
       cwd: process.cwd(),

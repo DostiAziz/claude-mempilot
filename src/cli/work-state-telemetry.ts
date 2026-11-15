@@ -6,7 +6,11 @@ import { isWorkStateEnabled } from '../shared/work-state-setting.js';
 import { loadFromFileOnce } from '../shared/hook-settings.js';
 import { workStateOutcome, workStateTool, workStatePlatform, type InstructionState } from '../shared/work-state-telemetry.js';
 import type { NormalizedHookInput } from './types.js';
-import { WORK_STATE_RULE } from '../services/context/sections/WorkStateRenderer.js';
+import {
+  WORK_STATE_COMPACT_EMPTY,
+  WORK_STATE_COMPACT_RULE,
+  WORK_STATE_RULE,
+} from '../services/context/sections/WorkStateRenderer.js';
 
 const mcpProcessId = randomUUID();
 
@@ -24,7 +28,9 @@ export function spoolWorkStateInstruction(input: NormalizedHookInput, text: stri
   try {
     if (!resolveTelemetryConsent(process.env, loadTelemetryConfig())) return;
     const enabled = isWorkStateEnabled(process.env.CLAUDE_MEM_WORK_STATE_ENABLED ?? loadFromFileOnce().CLAUDE_MEM_WORK_STATE_ENABLED);
-    const hasRule = text.includes(WORK_STATE_RULE);
+    const hasRule = text.includes(WORK_STATE_RULE)
+      || text.includes(WORK_STATE_COMPACT_RULE)
+      || text.includes(WORK_STATE_COMPACT_EMPTY);
     const state: InstructionState = reason ?? (hasRule ? 'returned' : !enabled ? 'disabled' : 'missing');
     spoolHookEvent('work_state_telemetry', {
       kind: 'instruction', contentSessionId: input.sessionId,

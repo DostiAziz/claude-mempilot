@@ -3,6 +3,20 @@ import { runDistillationMigrations } from '../../sqlite/migrations/runner.js';
 import type { CodeImpactReport } from '../../code-graph/types.js';
 
 export const BRIEFING_EXTENSION_CHAR_LIMIT = 3_500;
+export const BRIEFING_COMPACT_CHAR_LIMIT = 1_800;
+
+export interface BriefingRenderOptions {
+  maxChars?: number;
+  compact?: boolean;
+  currentBranch?: string | null;
+  mergedBranches?: ReadonlySet<string>;
+}
+
+export interface BriefingRenderResult {
+  text: string;
+  consumedObservationIds: number[];
+  activeBranch: string | null;
+}
 
 export interface KnowledgeGraphFeatureRow {
   id: number;
@@ -416,21 +430,203 @@ export function formatFeatureHistoryMcpText(history: FeatureHistoryResult): stri
   return lines.join('\n').trimEnd();
 }
 
-/**
- * Renders the SessionStart Knowledge Graph briefing extension:
- * - Open features ( preferring distilled features first )
- * - Recent decisions
- * - Open TODOs
- * Respects `maxChars` (~1K tokens default), truncating TODOs first, then
- * decisions, then features. Returns '' if all three sections are empty.
- */
-export function renderBriefingExtensions(
+function parseConsumedObservationIds(raw: string | null): number[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function clipText(text: string, maxChars: number): string {
+  const normalized = text.replace(/\n{3,}/g, '\n\n').trim();
+  if (maxChars <= 0) return '';
+  if (normalized.length <= maxChars) return normalized;
+  const slice = normalized.slice(0, maxChars - 1);
+  const breakIdx = Math.max(slice.lastIndexOf('\n'), slice.lastIndexOf(' '));
+  const cut = breakIdx > maxChars * 0.5 ? slice.slice(0, breakIdx) : slice;
+  return `${cut.trimEnd()}…`;
+}
+
+function isMergedOtherBranch(
+  branchName: string | null | undefined,
+  currentBranch: string | null,
+  mergedBranches?: ReadonlySet<string>,
+): boolean {
+  if (!branchName || !mergedBranches || mergedBranches.size === 0) return false;
+  if (branchName === currentBranch || branchName === 'main' || branchName === 'master') return false;
+  return mergedBranches.has(branchName);
+}
+
+function prioritizeCurrentBranch<T extends { branch_name?: string | null }>(
+  items: T[],
+  currentBranch: string | null,
+): T[] {
+  if (!currentBranch) return items;
+  const matching: T[] = [];
+  const other: T[] = [];
+  for (const item of items) {
+    if (item.branch_name === currentBranch) matching.push(item);
+    else other.push(item);
+  }
+  return [...matching, ...other];
+}
+
+function renderCompactBriefingExtensions(
   db: Database,
   projects: string[],
-  options: { maxChars?: number } = {},
-): string {
+  options: BriefingRenderOptions,
+): BriefingRenderResult {
+  const maxChars = options.maxChars ?? BRIEFING_COMPACT_CHAR_LIMIT;
+  if (maxChars <= 200 || !hasKnowledgeGraphTables(db)) {
+    return { text: '', consumedObservationIds: [], activeBranch: null };
+  }
+
+  const currentBranch = options.currentBranch?.trim() || null;
+  const mergedBranches = options.mergedBranches;
+
+  const allOpenFeatures = queryKnowledgeGraphFeatures(db, projects, { status: 'open', limit: 15 })
+    .filter(f => !isMergedOtherBranch(f.branch_name, currentBranch, mergedBranches));
+
+  const activeFeature = currentBranch
+    ? allOpenFeatures.find(f => f.branch_name === currentBranch) ?? null
+    : null;
+  const activeHasDistill = Boolean(activeFeature?.last_distill_body?.trim());
+
+  const remainingFeatures = activeFeature && activeHasDistill
+    ? allOpenFeatures.filter(f => f.id !== activeFeature.id)
+    : allOpenFeatures;
+  const meaningfulOther = remainingFeatures.filter(f => f.last_distill_at !== null || f.title !== f.branch_name);
+  const initialOtherFeatures = (meaningfulOther.length > 0 ? meaningfulOther : remainingFeatures).slice(0, 3);
+
+  const openDecisionsPool = queryKnowledgeGraphDecisions(db, projects, { limit: 15 })
+    .filter(d => !isMergedOtherBranch(d.branch_name, currentBranch, mergedBranches));
+  const initialDecisions = prioritizeCurrentBranch(openDecisionsPool, currentBranch).slice(0, 3);
+
+  const openTodosPool = queryKnowledgeGraphTodos(db, projects, { status: 'open', limit: 15 })
+    .filter(t => !isMergedOtherBranch(t.branch_name, currentBranch, mergedBranches));
+  const initialTodos = prioritizeCurrentBranch(openTodosPool, currentBranch).slice(0, 3);
+
+  if (
+    !activeHasDistill
+    && initialOtherFeatures.length === 0
+    && initialDecisions.length === 0
+    && initialTodos.length === 0
+  ) {
+    return { text: '', consumedObservationIds: [], activeBranch: null };
+  }
+
+  let activeBodyCap = activeHasDistill ? 700 : 0;
+  let curOtherFeatures = [...initialOtherFeatures];
+  let curDecisions = [...initialDecisions];
+  let curTodos = [...initialTodos];
+  let showFooter = true;
+
+  const buildActiveBlock = (): string => {
+    if (!activeFeature || activeBodyCap <= 0 || !activeFeature.last_distill_body?.trim()) return '';
+    const date = activeFeature.last_distill_at ? activeFeature.last_distill_at.slice(0, 10) : 'pending';
+    const heading = activeFeature.title !== activeFeature.branch_name
+      ? `## Active feature: F#${activeFeature.id} — ${activeFeature.title} (\`${activeFeature.branch_name}\`, ${date})`
+      : `## Active feature: F#${activeFeature.id} (\`${activeFeature.branch_name}\`, ${date})`;
+    return `${heading}\n${clipText(activeFeature.last_distill_body, activeBodyCap)}`;
+  };
+
+  const buildOtherFeaturesBlock = (items: KnowledgeGraphFeatureRow[]): string => {
+    if (items.length === 0) return '';
+    const heading = activeHasDistill ? `## Other open features (${items.length})` : `## Open features (${items.length})`;
+    const lines = items.map(f => {
+      const date = f.last_distill_at ? f.last_distill_at.slice(0, 10) : 'open';
+      const label = f.title !== f.branch_name ? `: ${f.title}` : '';
+      return `- F#${f.id} \`${f.branch_name}\`${label} (${date})`;
+    });
+    return [heading, ...lines].join('\n');
+  };
+
+  const buildDecisionsBlock = (items: KnowledgeGraphDecisionRow[]): string => {
+    if (items.length === 0) return '';
+    const lines = items.map(d => `- D#${d.id} [${d.topic}]: ${d.choice} (F#${d.feature_id})`);
+    return [`## Recent decisions (${items.length})`, ...lines].join('\n');
+  };
+
+  const buildTodosBlock = (items: KnowledgeGraphTodoRow[]): string => {
+    if (items.length === 0) return '';
+    const lines = items.map(t => `- T#${t.id}: ${t.body}${t.feature_id ? ` (F#${t.feature_id})` : ''}`);
+    return [`## Open TODOs (${items.length})`, ...lines].join('\n');
+  };
+
+  const assemble = (): string => {
+    const blocks = [
+      buildActiveBlock(),
+      buildOtherFeaturesBlock(curOtherFeatures),
+      buildDecisionsBlock(curDecisions),
+      buildTodosBlock(curTodos),
+    ].filter(Boolean);
+    if (blocks.length === 0) return '';
+    if (showFooter) {
+      blocks.push('*Details: `get_feature_history`, `list_decisions`, `list_open_todos`.*');
+    }
+    return blocks.join('\n\n');
+  };
+
+  let rendered = assemble();
+  while (rendered.length > maxChars && curTodos.length > 0) {
+    curTodos.pop();
+    rendered = assemble();
+  }
+  while (rendered.length > maxChars && curOtherFeatures.length > 0) {
+    curOtherFeatures.pop();
+    rendered = assemble();
+  }
+  while (rendered.length > maxChars && curDecisions.length > 0) {
+    curDecisions.pop();
+    rendered = assemble();
+  }
+  if (rendered.length > maxChars && activeBodyCap > 350) {
+    activeBodyCap = 350;
+    rendered = assemble();
+  }
+  if (rendered.length > maxChars && activeBodyCap > 0) {
+    activeBodyCap = 0;
+    rendered = assemble();
+  }
+  if (rendered.length > maxChars && showFooter) {
+    showFooter = false;
+    rendered = assemble();
+  }
+
+  const finalText = rendered.length <= maxChars ? rendered : '';
+  const keptActiveSummary = Boolean(finalText && activeFeature && activeBodyCap > 0);
+  return {
+    text: finalText,
+    consumedObservationIds: keptActiveSummary && activeFeature
+      ? parseConsumedObservationIds(activeFeature.consumed_observation_ids)
+      : [],
+    activeBranch: keptActiveSummary && activeFeature ? activeFeature.branch_name : null,
+  };
+}
+
+/**
+ * Renders the SessionStart Knowledge Graph briefing extension, returning both the
+ * rendered markdown and any observation IDs already summarized in the active
+ * branch's distilled reflection.
+ */
+export function renderBriefingExtensionsWithMeta(
+  db: Database,
+  projects: string[],
+  options: BriefingRenderOptions = {},
+): BriefingRenderResult {
+  if (options.compact) {
+    return renderCompactBriefingExtensions(db, projects, options);
+  }
+
   const maxChars = options.maxChars ?? BRIEFING_EXTENSION_CHAR_LIMIT;
-  if (maxChars <= 200 || !hasKnowledgeGraphTables(db)) return '';
+  if (maxChars <= 200 || !hasKnowledgeGraphTables(db)) {
+    return { text: '', consumedObservationIds: [], activeBranch: null };
+  }
 
   const allOpenFeatures = queryKnowledgeGraphFeatures(db, projects, { status: 'open', limit: 8 });
   // Prefer features that either have a distilled reflection or a meaningful title
@@ -442,7 +638,7 @@ export function renderBriefingExtensions(
   const todos = queryKnowledgeGraphTodos(db, projects, { status: 'open', limit: 5 });
 
   if (featuresToShow.length === 0 && decisions.length === 0 && todos.length === 0) {
-    return '';
+    return { text: '', consumedObservationIds: [], activeBranch: null };
   }
 
   const buildFeatureBlock = (items: KnowledgeGraphFeatureRow[]): string => {
@@ -508,7 +704,27 @@ export function renderBriefingExtensions(
     rendered = assemble();
   }
 
-  return rendered.length <= maxChars ? rendered : '';
+  return {
+    text: rendered.length <= maxChars ? rendered : '',
+    consumedObservationIds: [],
+    activeBranch: null,
+  };
+}
+
+/**
+ * Renders the SessionStart Knowledge Graph briefing extension:
+ * - Open features ( preferring distilled features first )
+ * - Recent decisions
+ * - Open TODOs
+ * Respects `maxChars`, truncating TODOs first, then decisions, then features.
+ * Returns '' if all sections are empty.
+ */
+export function renderBriefingExtensions(
+  db: Database,
+  projects: string[],
+  options: BriefingRenderOptions = {},
+): string {
+  return renderBriefingExtensionsWithMeta(db, projects, options).text;
 }
 
 export function formatCodeImpactMcpText(

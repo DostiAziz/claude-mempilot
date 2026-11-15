@@ -42,6 +42,7 @@ function renderDayTimelineAgent(
   dayItems: TimelineItem[],
   fullObservationIds: Set<Observation['id']>,
   config: ContextConfig,
+  duplicateCounts?: ReadonlyMap<Observation['id'], number>,
 ): string[] {
   const output: string[] = [];
 
@@ -67,7 +68,7 @@ function renderDayTimelineAgent(
         const detailField = getDetailField(obs, config);
         output.push(...Agent.renderAgentFullObservation(obs, timeDisplay, detailField, config));
       } else {
-        output.push(Agent.renderAgentTableRow(obs, timeDisplay, config));
+        output.push(Agent.renderAgentTableRow(obs, timeDisplay, config, duplicateCounts?.get(obs.id)));
       }
     }
   }
@@ -78,11 +79,12 @@ function renderDayTimelineAgent(
 export function renderAgentTimeline(
   timeline: TimelineItem[],
   fullObservationIds: Set<Observation['id']>,
-  config: ContextConfig
+  config: ContextConfig,
+  duplicateCounts?: ReadonlyMap<Observation['id'], number>,
 ): string[] {
   const output: string[] = [];
   for (const [day, dayItems] of groupTimelineByDay(timeline)) {
-    output.push(...renderDayTimelineAgent(day, dayItems, fullObservationIds, config));
+    output.push(...renderDayTimelineAgent(day, dayItems, fullObservationIds, config, duplicateCounts));
   }
   return output;
 }
