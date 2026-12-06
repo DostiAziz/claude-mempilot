@@ -25,6 +25,7 @@ import { SyncApply, type SyncOp } from '../../../src/services/sync/SyncApply.js'
 import { SyncClient, decodeChanges } from '../../../src/services/sync/SyncClient.js';
 import { buildContentOperation, parseCanonicalOperation, stableDocumentId } from '../../../src/services/sync/CanonicalContent.js';
 import { renderWorkStateLines } from '../../../src/services/context/sections/WorkStateRenderer.js';
+import { onContextInvalidation } from '../../../src/shared/context-invalidation.js';
 
 const SELF = 'device-fixture';
 const REMOTE = 'device-a';
@@ -175,6 +176,21 @@ describe('work_state cloud sync', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it('announces committed work-state kinds and lists without triggering unrelated rule rebuilds', () => {
+    const observed: unknown[] = [];
+    const stop = onContextInvalidation(event => {
+      if (event.reason !== 'SyncApply.applyOps') return;
+      expect(db.inTransaction).toBe(false);
+      expect(db.query('SELECT COUNT(*) AS n FROM work_state_entries').get()).toEqual({ n: 1 });
+      observed.push(event.changes);
+    });
+    try {
+      const apply = new SyncApply(db, { deviceId: SELF, now: () => FIXED_NOW });
+      expect(apply.applyOps([workStateOp('rule', { task: 'Rule: one', then: 'Keep source evidence.' }, { listName: 'my-rules' })]).applied).toBe(1);
+      expect(observed).toEqual([{ kinds: ['work_state'], workStateLists: ['my-rules'] }]);
+    } finally { stop(); }
+  });
+
   it('gives the table its sync columns (v66) and replays rows by write clock, not rowid', () => {
     const columns = (db.query('PRAGMA table_info(work_state_entries)').all() as Array<{ name: string }>).map(column => column.name);
     expect(columns).toEqual(expect.arrayContaining(['synced_at', 'origin_device_id', 'origin_local_id', 'sync_rev']));
@@ -182,9 +198,11 @@ describe('work_state cloud sync', () => {
 
     // A row pulled later from another device carries an earlier write clock.
     store.appendWorkStateEntry({ project: 'proj-x', listName: 'release', fields: { task: 'publish', status: 'doing' }, createdAtEpoch: 2_000 });
+    // Plain 1000 in the SQL: digit separators need SQLite 3.46+, and Bun on
+    // macOS uses the system SQLite (3.43 on macOS 15).
     db.prepare(`
       INSERT INTO work_state_entries (project, list_name, fields, created_at, created_at_epoch, synced_at, origin_device_id, origin_local_id)
-      VALUES ('proj-x', 'release', '{"task":"publish","status":"todo"}', ?, 1_000, 5, ?, '9')
+      VALUES ('proj-x', 'release', '{"task":"publish","status":"todo"}', ?, 1000, 5, ?, '9')
     `).run(new Date(1_000).toISOString(), REMOTE);
     const entries = store.getWorkStateEntries(['proj-x']);
     expect(entries.map(entry => entry.created_at_epoch)).toEqual([1_000, 2_000]);
@@ -492,7 +510,7 @@ function appliedVersions(db: Database): number[] {
 /**
  * Undo the two work-state sync steps on a database the current chain built:
  * the ledgers' kind CHECK goes back to the three launch kinds, the table loses
- * its sync columns, and the v66/v67 rows go. What is left is main's v65 schema.
+ * its sync columns, and later migration stamps go. The work-state upgrade starts at v65.
  */
 function rollBackWorkStateSyncSteps(db: Database): void {
   for (const table of SYNC_LEDGERS) {
@@ -504,7 +522,7 @@ function rollBackWorkStateSyncSteps(db: Database): void {
   db.run('DROP INDEX ux_work_state_entries_origin');
   for (const column of WORK_STATE_SYNC_COLUMNS) db.run(`ALTER TABLE work_state_entries DROP COLUMN ${column}`);
   // Roll back everything after v65, not just the work-state steps: v68's
-  // observation_files row and the v69-v71 media schema would otherwise remain
+  // observation_files row, the v69-v72 media schema and v73's replay ledger would otherwise remain
   // the newest applied versions and the fixture would no longer be a database
   // main left at v65.
   db.run('DROP TABLE IF EXISTS observation_files');
@@ -514,7 +532,20 @@ function rollBackWorkStateSyncSteps(db: Database): void {
     'media_cloud_deletions', 'media_attachments', 'media_events']) {
     db.run(`DROP TABLE IF EXISTS ${table}`);
   }
-  db.run('DELETE FROM schema_versions WHERE version IN (66, 67, 68, 69, 70, 71)');
+  // v73: the committed tool-use ledger and the deleted-session tombstones.
+  for (const trigger of ['prevent_deleted_sdk_session_insert', 'prevent_deleted_sdk_session_update',
+    'prevent_deleted_tool_use_insert', 'prevent_deleted_tool_use_update']) {
+    db.run(`DROP TRIGGER IF EXISTS ${trigger}`);
+  }
+  for (const table of ['committed_observation_tool_uses', 'deleted_content_sessions', 'deleted_memory_sessions']) {
+    db.run(`DROP TABLE IF EXISTS ${table}`);
+  }
+  // v74: the deletion-cutoff triggers that replaced v73's.
+  for (const trigger of ['block_pre_deletion_sdk_session_insert', 'block_deleted_sdk_session_rekey',
+    'block_pre_deletion_tool_use_insert', 'block_pre_deletion_tool_use_update']) {
+    db.run(`DROP TRIGGER IF EXISTS ${trigger}`);
+  }
+  db.run('DELETE FROM schema_versions WHERE version > 65');
 }
 
 /** Counts every attempt to write the v65 row, kept or ignored: a BEFORE trigger fires either way. */

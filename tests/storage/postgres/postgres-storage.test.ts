@@ -142,6 +142,20 @@ describe('server beta postgres observation storage', () => {
     })).rejects.toThrow(/project_id must belong to team_id/);
   });
 
+  it('stores agent events whose payload carries NUL bytes from binary tool output', async () => {
+    const { project, session } = await createFixtureScope(storage);
+    const event = await storage.agentEvents.create({
+      projectId: project.id,
+      teamId: project.teamId,
+      serverSessionId: session.id,
+      sourceAdapter: 'claude-code',
+      eventType: 'tool_use',
+      payload: { tool_response: { stdout: '\x7fELF\u0002\u0000\u0000end' } },
+      occurredAt: new Date('2026-11-23T23:00:00.000Z')
+    });
+    expect((event.payload as { tool_response: { stdout: string } }).tool_response.stdout).toBe('\x7fELF\u0002end');
+  });
+
   it('deduplicates agent events with deterministic idempotency keys when source event IDs are omitted', async () => {
     const { project, session } = await createFixtureScope(storage);
     const occurredAt = new Date('2026-05-07T20:00:00.000Z');
@@ -187,6 +201,36 @@ describe('server beta postgres observation storage', () => {
     expect(second.id).toBe(first.id);
     expect(second.idempotencyKey).toBe(first.idempotencyKey);
     expect(duplicateNativeId.id).toBe(withNativeId.id);
+  });
+
+  it('keeps completed generation state when a session creation is replayed', async () => {
+    const { project } = await createFixtureScope(storage);
+    const request = { projectId: project.id, teamId: project.teamId, contentSessionId: 'replay' };
+    const first = await storage.sessions.create(request);
+    await storage.sessions.markGenerationCompleted({ ...request, id: first.id });
+    const replay = await storage.sessions.create(request);
+    expect(replay.id).toBe(first.id);
+    expect(replay.generationStatus).toBe('completed');
+    const explicit = await storage.sessions.create({ ...request, generationStatus: 'processing' });
+    expect(explicit.generationStatus).toBe('processing');
+  });
+
+  it('links an initially unscoped event when its session becomes known on redelivery', async () => {
+    const { project, session } = await createFixtureScope(storage);
+    const scope = { projectId: project.id, teamId: project.teamId };
+    const input = {
+      ...scope, contentSessionId: 'local-session', sourceAdapter: 'hook',
+      eventType: 'tool_use', occurredAt: new Date('2026-05-07T20:00:00Z')
+    };
+    const first = await storage.agentEvents.create(input);
+    expect(first.serverSessionId).toBeNull();
+    const linked = await storage.agentEvents.create({ ...input, serverSessionId: session.id });
+    expect(linked.id).toBe(first.id);
+    expect(linked.serverSessionId).toBe(session.id);
+    const other = await storage.sessions.create(scope);
+    const replay = await storage.agentEvents.create({ ...input, serverSessionId: other.id });
+    expect(replay.serverSessionId).toBe(session.id);
+    expect(await storage.agentEvents.listByProject({ ...scope, serverSessionId: session.id })).toHaveLength(1);
   });
 
   it('creates observations, searches content, links sources, and preserves generation retry idempotency', async () => {

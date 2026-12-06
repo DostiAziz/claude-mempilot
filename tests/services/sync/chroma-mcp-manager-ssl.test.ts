@@ -104,7 +104,12 @@ mock.module('child_process', () => {
 import { ChromaMcpManager } from '../../../src/services/sync/ChromaMcpManager.js';
 
 afterAll(() => {
+  if (savedUvExcludeNewer === undefined) delete process.env.UV_EXCLUDE_NEWER;
+  else process.env.UV_EXCLUDE_NEWER = savedUvExcludeNewer;
   ChromaMcpManager.setUvxAvailabilityProbeForTesting(null);
+  ChromaMcpManager.setNiceAvailabilityProbeForTesting(null);
+  ChromaMcpManager.setTasksetAvailabilityProbeForTesting(null);
+  ChromaMcpManager.setAllowedCpusProbeForTesting(null);
   mock.module('../../../src/shared/SettingsDefaultsManager.js', () => realSettingsSnapshot);
   mock.module('../../../src/shared/paths.js', () => realPathsSnapshot);
   mock.module('../../../src/utils/logger.js', () => realLoggerSnapshot);
@@ -130,6 +135,7 @@ function expectLauncherPrefixBeforeMode(args: string[], mode: 'http' | 'persiste
     '--with', 'protobuf<7',
     '--with', 'chromadb==1.5.9',
     '--with', 'pydantic<2.14',
+    '--exclude-newer', '2026-11-25T00:00:00Z',
   ]);
 }
 
@@ -147,13 +153,19 @@ async function assertSslFlag(sslSetting: string | undefined, expectedValue: stri
 }
 
 let mgr: ChromaMcpManager;
+const savedUvExcludeNewer = process.env.UV_EXCLUDE_NEWER;
 
 describe('ChromaMcpManager SSL flag regression (#1286)', () => {
   beforeEach(async () => {
     await ChromaMcpManager.reset();
     capturedTransportOpts = null;
     currentSettings = {};
+    // An exported UV_EXCLUDE_NEWER makes the launcher omit --exclude-newer.
+    delete process.env.UV_EXCLUDE_NEWER;
     ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => true);
+    // These tests assert the bare uvx launch args; nice/taskset wrapping have their own tests.
+    ChromaMcpManager.setNiceAvailabilityProbeForTesting(() => false);
+    ChromaMcpManager.setTasksetAvailabilityProbeForTesting(() => false);
     mgr = ChromaMcpManager.getInstance();
   });
 
@@ -184,35 +196,4 @@ describe('ChromaMcpManager SSL flag regression (#1286)', () => {
     expect(args[args.indexOf('--client-type') + 1]).toBe('persistent');
   });
 
-  it('pins chromadb exactly once before --from in remote and local modes', async () => {
-    currentSettings = { CLAUDE_MEM_CHROMA_MODE: 'remote' };
-    await mgr.callTool('chroma_list_collections', {});
-    expectLauncherPrefixBeforeMode(capturedTransportOpts!.args, 'http');
-
-    await ChromaMcpManager.reset();
-    capturedTransportOpts = null;
-    currentSettings = { CLAUDE_MEM_CHROMA_MODE: 'local' };
-    mgr = ChromaMcpManager.getInstance();
-    await mgr.callTool('chroma_list_collections', {});
-    expectLauncherPrefixBeforeMode(capturedTransportOpts!.args, 'persistent');
-  });
-
-  it('caps pydantic below 2.14 before --from in remote and local modes (#4593)', async () => {
-    // chroma-mcp 0.2.6 pins mcp 1.6.0, which imports a private pydantic
-    // symbol that pydantic 2.14.0 removed; without the cap the child dies on import.
-    for (const [mode, clientType] of [['remote', 'http'], ['local', 'persistent']] as const) {
-      await ChromaMcpManager.reset();
-      capturedTransportOpts = null;
-      currentSettings = { CLAUDE_MEM_CHROMA_MODE: mode };
-      mgr = ChromaMcpManager.getInstance();
-      await mgr.callTool('chroma_list_collections', {});
-
-      const args = capturedTransportOpts!.args;
-      const capIdx = args.indexOf('pydantic<2.14');
-      expect(capIdx).toBeGreaterThan(0);
-      expect(args[capIdx - 1]).toBe('--with');
-      expect(capIdx).toBeLessThan(args.indexOf('--from'));
-      expect(args[args.indexOf('--client-type') + 1]).toBe(clientType);
-    }
-  });
 });

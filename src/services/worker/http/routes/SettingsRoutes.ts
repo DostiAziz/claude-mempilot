@@ -14,12 +14,15 @@ import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsMana
 import { clearPortCache } from '../../../../shared/worker-utils.js';
 import { snapshotDependencyHealth } from '../../../../shared/dependency-health.js';
 import { ensureSettingsDocument, updateSettingsDocument } from '../../../../shared/settings-document.js';
-import { isHttpUrl } from '../../../../shared/openrouter-base-url.js';
 import { parseContextCountValue } from '../../../../shared/context-count.js';
 import { OPENROUTER_REASONING_EFFORTS, parseOpenRouterReasoningEffort } from '../../OpenRouterProvider.js';
 import { parseOpenAICompatReasoning } from '../../reasoning-budget.js';
+import { parseProviderBySource } from '../../../../shared/provider-by-source.js';
+import { OPENAI_COMPAT_REASONING_EFFORTS, parseOpenAICompatReasoningEffort, QUOTA_FALLBACK_OPTIONS } from '../../../../ui/provider-options.js';
 import { CODEX_REASONING_EFFORTS, isCodexReasoningEffort } from '../../CodexProvider.js';
 import { emitContextInvalidation, noteUserSettingsSaved } from '../../../../shared/context-invalidation.js';
+import { WORK_VIEW_AGENT_CHOICES } from '../../../work-view/refresh-task.js';
+import { CORPUS_AGENT_CHOICES } from '../../knowledge/CorpusAgent.js';
 
 const toggleMcpSchema = z.object({
   enabled: z.boolean(),
@@ -47,7 +50,7 @@ const SECRET_SETTING_KEYS = new Set([
   'CLAUDE_MEM_TELEGRAM_WRAPUP_ROUTES',
   'CLAUDE_MEM_SERVER_API_KEY',
   'CLAUDE_MEM_SERVER_BETA_API_KEY',
-  'CLAUDE_MEM_TV_TOKEN',
+  'CLAUDE_MEM_LOCAL_API_TOKEN',
   'CLAUDE_MEM_WORKER_INGEST_TOKEN',
   'CLAUDE_MEM_PRO_MEMORY_KEY',
   'CLAUDE_MEM_REDIS_URL',
@@ -56,6 +59,11 @@ const SECRET_SETTING_KEYS = new Set([
   'CLAUDE_MEM_GROK_BOT_WEBHOOK_SECRET',
   'CLAUDE_MEM_GROK_BOT_WEBHOOK_URL',
   'CLAUDE_MEM_NOTION_TOKEN',
+  // Contact details, not credentials, but this GET answers any localhost page.
+  // The viewer never shows them, and HTTP cannot write them.
+  'CLAUDE_MEM_ONLINE_SIGNUP_EMAIL',
+  'CLAUDE_MEM_ONLINE_SIGNUP_NOTE',
+  'CLAUDE_MEM_PRO_TRIAL_EMAIL',
 ]);
 
 function maskSecretString(value: string): string {
@@ -118,12 +126,52 @@ function withoutEnvironmentEchoes(posted: Record<string, unknown>, settingsPath:
   );
 }
 
-// Spawn-binary paths: file/env only. Even if a key is accidentally re-added to
-// the HTTP write list below, this set keeps it from being persisted via POST.
-const FILE_ONLY_SETTING_KEYS = new Set([
+// Spawn-binary paths and filesystem/listen redirects: file/env only. Even if
+// a key is accidentally re-added to the HTTP write list below, this set keeps
+// it from being persisted via POST. CLAUDE_MEM_DATA_DIR is where memories and
+// every secret live — an HTTP-writable redirect hands them to any caller that
+// reaches the API. CLAUDE_MEM_WORKER_HOST decides the bind interface; changing
+// it remotely could re-expose the worker on a non-loopback address without
+// the local API token ever being written. The auto-update pair
+// decides what the installer runs on this machine:
+// CLAUDE_MEM_AUTO_UPDATE_PROMOTED_RELEASE_URL names the file that picks the
+// version `npx claude-mem@<version> update` installs (the updater reads it
+// from the file alone, never the environment: auto-update-check.ts
+// readAutoUpdateSettings), and CLAUDE_MEM_AUTO_UPDATE decides whether that
+// runs at all. Provider endpoints also choose where stored credentials and
+// prompt content go; the compatible preset supplies that destination when
+// its explicit base URL is empty, so it has the same boundary.
+// CLAUDE_MEM_LOCAL_API_TOKEN is the credential the local-api-token mode checks; a
+// caller that could rewrite or clear it over HTTP would hold the key to the
+// door it is meant to guard.
+export const FILE_ONLY_SETTING_KEYS = new Set([
   'CLAUDE_CODE_PATH',
   'CLAUDE_MEM_CODEX_PATH',
   'CLAUDE_MEM_CHROMA_UVX_PATH',
+  'CLAUDE_MEM_DATA_DIR',
+  'CLAUDE_MEM_WORKER_HOST',
+  // The port is a bind-time setting: the running worker binds once at startup
+  // and never rebinds. If a save over HTTP switched it, short-lived hook
+  // processes would resolve the new port, find nothing listening, and
+  // ensureWorkerAliveOnce() would spawn a SECOND worker on the same
+  // CLAUDE_MEM_DATA_DIR — two processes writing one SQLite database and
+  // Chroma index, while the open viewer still talks to the old port. Same
+  // boundary as CLAUDE_MEM_WORKER_HOST: edit settings.json, restart the worker.
+  'CLAUDE_MEM_WORKER_PORT',
+  'CLAUDE_MEM_AUTO_UPDATE',
+  'CLAUDE_MEM_AUTO_UPDATE_PROMOTED_RELEASE_URL',
+  'CLAUDE_MEM_OPENROUTER_BASE_URL',
+  'CLAUDE_MEM_OPENAI_COMPAT_BASE_URL',
+  'CLAUDE_MEM_OPENAI_COMPAT_PRESET',
+  // The per-session endpoint map is a destination (and a model translation)
+  // setting, like the two above: the viewer and POST /api/settings may not
+  // point a session's observer at another host or id. File/env only.
+  'CLAUDE_MEM_OPENAI_COMPAT_SESSION_ENDPOINTS',
+  'CLAUDE_MEM_LOCAL_API_TOKEN',
+  // It decides which host receives that token, so it is part of the same boundary:
+  // a caller that could point it at its own host over HTTP would only have to wait
+  // for the next hook to hand it the token (#6390).
+  'CLAUDE_MEM_LOCAL_API_TOKEN_REMOTE_HOST',
 ]);
 
 const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -168,6 +216,38 @@ export function isForeignLoopbackBrowserWrite(req: Pick<Request, 'headers'>): bo
 
   const originPort = originUrl.port || '80';
   return originPort !== port;
+}
+
+/**
+ * True when a GET comes from a browser page other than the worker's own. A
+ * read that runs something for the caller (resolving a project from `cwd` runs
+ * `git` there) needs more than the write guard: a `no-cors` fetch or an
+ * `<img src>` sends no Origin, so this also refuses a foreign Referer and a
+ * `same-site`/`cross-site` fetch with neither header (another localhost port is
+ * same-site). Requests with no Origin, Referer or Sec-Fetch-Site (hooks, the
+ * CLI, the MCP server) and `same-origin`/`none` fetches pass. Exported for tests.
+ */
+export function isForeignBrowserRead(req: Pick<Request, 'headers'>): boolean {
+  if (isForeignLoopbackBrowserWrite(req)) return true;
+  const rawReferer = req.headers?.referer;
+  if (Array.isArray(rawReferer)) return true;
+  const hasReferer = typeof rawReferer === 'string' && rawReferer.length > 0;
+  if (hasReferer) {
+    let refererOrigin: string;
+    try {
+      refererOrigin = new URL(rawReferer).origin;
+    } catch {
+      return true;
+    }
+    // Same test as the Origin above: only this worker's own loopback host:port.
+    if (isForeignLoopbackBrowserWrite({ headers: { origin: refererOrigin, host: req.headers.host } })) return true;
+  }
+  const site = req.headers?.['sec-fetch-site'];
+  if (site === 'same-site' || site === 'cross-site') {
+    const hasOrigin = typeof req.headers.origin === 'string' && req.headers.origin.length > 0;
+    if (!hasOrigin && !hasReferer) return true;
+  }
+  return false;
 }
 
 export class SettingsRoutes extends BaseRouteHandler {
@@ -286,7 +366,7 @@ export class SettingsRoutes extends BaseRouteHandler {
     // trusts loopback — so any page that can reach this origin could set one
     // of these. Secrets stay off this list except the two provider keys the
     // viewer Settings UI must save (Gemini / OpenRouter); those are masked on
-    // GET and an unchanged mask is skipped on POST. Observation TV / Chroma /
+    // GET and an unchanged mask is skipped on POST. Local API / Chroma /
     // Telegram / CloudSync / Redis tokens remain file/env only.
     //
     // Executable spawn paths (CLAUDE_CODE_PATH, CLAUDE_MEM_CODEX_PATH,
@@ -297,9 +377,13 @@ export class SettingsRoutes extends BaseRouteHandler {
       'CLAUDE_MEM_MODEL',
       'CLAUDE_MEM_CONTEXT_OBSERVATIONS',
       'CLAUDE_MEM_SESSION_START_INCLUDE_ALL_SOURCES',
-      'CLAUDE_MEM_WORKER_PORT',
-      'CLAUDE_MEM_WORKER_HOST',
       'CLAUDE_MEM_PROVIDER',
+      'CLAUDE_MEM_PROVIDER_BY_SOURCE',
+      'CLAUDE_MEM_OBSERVER_ENABLED',
+      // The viewer's "Keep images" switch. Inference stays file/env only: it
+      // sends images to a paid model and has no switch.
+      'CLAUDE_MEM_MEDIA_CAPTURE_ENABLED',
+      'CLAUDE_MEM_REVIEW_STACK_IMAGE_PREVIEWS',
       'CLAUDE_MEM_CODEX_MODEL',
       'CLAUDE_MEM_CODEX_REASONING_EFFORT',
       'CLAUDE_MEM_CLAUDE_AUTH_METHOD',
@@ -309,16 +393,15 @@ export class SettingsRoutes extends BaseRouteHandler {
       'CLAUDE_MEM_GEMINI_RATE_LIMITING_ENABLED',
       'CLAUDE_MEM_OPENROUTER_API_KEY',
       'CLAUDE_MEM_OPENROUTER_API_KEYS',
-      'CLAUDE_MEM_OPENROUTER_BASE_URL',
       'CLAUDE_MEM_OPENROUTER_MODEL',
       'CLAUDE_MEM_OPENROUTER_SITE_URL',
       'CLAUDE_MEM_OPENROUTER_APP_NAME',
-      // The openai-compatible endpoint, as the viewer edits it. Its key stays
-      // file/env only (CLAUDE_MEM_OPENAI_COMPAT_API_KEY / OPENAI_COMPAT_API_KEY).
-      'CLAUDE_MEM_OPENAI_COMPAT_PRESET',
-      'CLAUDE_MEM_OPENAI_COMPAT_BASE_URL',
+      // Destination and credentials are file/env only. The viewer may still
+      // choose the model and reasoning policy for the configured endpoint.
       'CLAUDE_MEM_OPENAI_COMPAT_MODEL',
+      'CLAUDE_MEM_OPENAI_COMPAT_DEFAULT_MODEL',
       'CLAUDE_MEM_OPENAI_COMPAT_REASONING',
+      'CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT',
       'CLAUDE_MEM_OPENROUTER_REASONING_EFFORT',
       'CLAUDE_MEM_OBSERVER_CONTEXT_WINDOW',
       'CLAUDE_MEM_OBSERVER_MAX_OUTPUT_TOKENS',
@@ -327,15 +410,20 @@ export class SettingsRoutes extends BaseRouteHandler {
       'CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD',
       'CLAUDE_MEM_WORK_VIEW_COPY_PROVIDER',
       'CLAUDE_MEM_WORK_VIEW_COPY_MODEL',
-      'CLAUDE_MEM_DATA_DIR',
+      'CLAUDE_MEM_WORK_VIEW_AGENT',
+      'CLAUDE_MEM_WORK_VIEW_CLAUDE_MODEL',
+      'CLAUDE_MEM_WORK_VIEW_CODEX_MODEL',
+      'CLAUDE_MEM_WORK_VIEW_GEMINI_MODEL',
+      'CLAUDE_MEM_WORK_VIEW_OPENCODE_MODEL',
+      'CLAUDE_MEM_WORK_VIEW_API_MODEL',
+      'CLAUDE_MEM_CORPUS_AGENT',
       'CLAUDE_MEM_LOG_LEVEL',
       'CLAUDE_MEM_PYTHON_VERSION',
       'CLAUDE_MEM_CLAUDE_CONFIG_DIR',
       'CLAUDE_MEM_OBSERVER_CLAUDE_CONFIG_DIR',
       'CLAUDE_MEM_CONTEXT_SHOW_READ_TOKENS',
       'CLAUDE_MEM_CONTEXT_SHOW_WORK_TOKENS',
-      'CLAUDE_MEM_CONTEXT_SHOW_SAVINGS_AMOUNT',
-      'CLAUDE_MEM_CONTEXT_SHOW_SAVINGS_PERCENT',
+      'CLAUDE_MEM_CONTEXT_SHOW_TERMINAL_OUTPUT',
       'CLAUDE_MEM_CONTEXT_OBSERVATION_TYPES',
       'CLAUDE_MEM_CONTEXT_OBSERVATION_CONCEPTS',
       'CLAUDE_MEM_CONTEXT_FULL_COUNT',
@@ -345,6 +433,8 @@ export class SettingsRoutes extends BaseRouteHandler {
       'CLAUDE_MEM_CONTEXT_SHOW_LAST_MESSAGE',
       'CLAUDE_MEM_FILE_READ_GATE_ENABLED',
       'CLAUDE_MEM_CONTEXT_MAIN_AGENT_ONLY',
+      'CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED',
+      'CLAUDE_MEM_WELCOME_HINT_ENABLED',
       'CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED',
       'CLAUDE_MEM_BACKUP_ENABLED',
       'CLAUDE_MEM_BACKUP_INTERVAL_HOURS',
@@ -430,6 +520,12 @@ export class SettingsRoutes extends BaseRouteHandler {
   });
 
   private validateSettings(settings: any): { valid: boolean; error?: string } {
+    for (const key of ['CLAUDE_MEM_OBSERVER_ENABLED', 'CLAUDE_MEM_MEDIA_CAPTURE_ENABLED', 'CLAUDE_MEM_REVIEW_STACK_IMAGE_PREVIEWS'] as const) {
+      if (settings[key] !== undefined && !['true', 'false'].includes(settings[key])) {
+        return { valid: false, error: `${key} must be "true" or "false"` };
+      }
+    }
+
     for (const key of ['CLAUDE_MEM_CODEX_MODEL', 'CLAUDE_MEM_CODEX_REASONING_EFFORT'] as const) {
       if (settings[key] !== undefined && typeof settings[key] !== 'string') {
         return { valid: false, error: `${key} must be a string` };
@@ -447,6 +543,11 @@ export class SettingsRoutes extends BaseRouteHandler {
       };
     }
 
+    if (settings.CLAUDE_MEM_PROVIDER_BY_SOURCE !== undefined) {
+      const bySource = parseProviderBySource(settings.CLAUDE_MEM_PROVIDER_BY_SOURCE);
+      if (!bySource.ok) return { valid: false, error: bySource.error };
+    }
+
     if (settings.CLAUDE_MEM_PROVIDER) {
       const validProviders = [
         'claude', 'gemini', 'openrouter', 'codex', 'openai-compatible',
@@ -459,10 +560,8 @@ export class SettingsRoutes extends BaseRouteHandler {
 
     // Empty is valid: it means the default, the Anthropic plan. 'off' turns it off.
     if (settings.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER) {
-      // The names provider-dispatch's QUOTA_FALLBACK_PROVIDERS accepts, plus QUOTA_FALLBACK_OFF.
-      const validFallbacks = ['claude', 'gemini', 'openrouter', 'openai-compatible', 'off'];
-      if (!validFallbacks.includes(settings.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER)) {
-        return { valid: false, error: 'CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER must be "claude" (or empty, the default), "gemini", "openrouter", "openai-compatible", or "off"' };
+      if (!(QUOTA_FALLBACK_OPTIONS as readonly string[]).includes(settings.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER)) {
+        return { valid: false, error: 'CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER must be empty (default) or one of: ' + QUOTA_FALLBACK_OPTIONS.join(', ') };
       }
     }
 
@@ -487,8 +586,8 @@ export class SettingsRoutes extends BaseRouteHandler {
 
     if (settings.CLAUDE_MEM_CONTEXT_OBSERVATIONS !== undefined) {
       const obsCount = parseContextCountValue(settings.CLAUDE_MEM_CONTEXT_OBSERVATIONS);
-      if (obsCount === undefined || obsCount < 1 || obsCount > 200) {
-        return { valid: false, error: 'CLAUDE_MEM_CONTEXT_OBSERVATIONS must be between 1 and 200' };
+      if (obsCount === undefined || obsCount < 0 || obsCount > 200) {
+        return { valid: false, error: 'CLAUDE_MEM_CONTEXT_OBSERVATIONS must be between 0 and 200' };
       }
     }
 
@@ -525,12 +624,12 @@ export class SettingsRoutes extends BaseRouteHandler {
 
     if (settings.CLAUDE_MEM_WORKER_HOST) {
       const host = settings.CLAUDE_MEM_WORKER_HOST;
-      // Loopback, plus the documented bind-all addresses used by Observation TV
-      // and Docker (docs/public/configuration.mdx). Arbitrary IPv4 used to be
+      // Loopback, plus the documented bind-all addresses used by Docker and
+      // remote capture (docs/public/configuration.mdx). Arbitrary IPv4 used to be
       // accepted and would expose the unauthenticated worker API on that NIC.
       const validHostPattern = /^(127\.0\.0\.1|0\.0\.0\.0|::1|::|localhost)$/;
       if (!validHostPattern.test(host)) {
-        return { valid: false, error: 'CLAUDE_MEM_WORKER_HOST must be a loopback address (127.0.0.1, ::1, localhost) or a bind-all address (0.0.0.0, ::) for Observation TV / Docker' };
+        return { valid: false, error: 'CLAUDE_MEM_WORKER_HOST must be a loopback address (127.0.0.1, ::1, localhost) or a bind-all address (0.0.0.0, ::) for Docker / remote capture' };
       }
     }
 
@@ -578,18 +677,22 @@ export class SettingsRoutes extends BaseRouteHandler {
     const booleanSettings = [
       'CLAUDE_MEM_CONTEXT_SHOW_READ_TOKENS',
       'CLAUDE_MEM_CONTEXT_SHOW_WORK_TOKENS',
-      'CLAUDE_MEM_CONTEXT_SHOW_SAVINGS_AMOUNT',
-      'CLAUDE_MEM_CONTEXT_SHOW_SAVINGS_PERCENT',
+      'CLAUDE_MEM_CONTEXT_SHOW_TERMINAL_OUTPUT',
       'CLAUDE_MEM_CONTEXT_SHOW_LAST_SUMMARY',
       'CLAUDE_MEM_CONTEXT_SHOW_LAST_MESSAGE',
       'CLAUDE_MEM_PREFER_COST_OPTIMIZATION',
+      'CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED',
+      'CLAUDE_MEM_WELCOME_HINT_ENABLED',
       'CLAUDE_MEM_FILE_READ_GATE_ENABLED',
       'CLAUDE_MEM_CONTEXT_MAIN_AGENT_ONLY',
       'CLAUDE_MEM_BACKUP_ENABLED',
     ];
 
     for (const key of booleanSettings) {
-      if (settings[key] && !['true', 'false'].includes(settings[key])) {
+      // Presence, not truthiness: a falsy value (0, "", null) is still a
+      // posted value, and readers only honor the strings "true"/"false",
+      // so saving one verbatim would report success and change nothing.
+      if (settings[key] !== undefined && !['true', 'false'].includes(settings[key])) {
         return { valid: false, error: `${key} must be "true" or "false"` };
       }
     }
@@ -603,8 +706,8 @@ export class SettingsRoutes extends BaseRouteHandler {
 
     if (settings.CLAUDE_MEM_CONTEXT_SESSION_COUNT !== undefined) {
       const count = parseContextCountValue(settings.CLAUDE_MEM_CONTEXT_SESSION_COUNT);
-      if (count === undefined || count < 1 || count > 50) {
-        return { valid: false, error: 'CLAUDE_MEM_CONTEXT_SESSION_COUNT must be between 1 and 50' };
+      if (count === undefined || count < 0 || count > 50) {
+        return { valid: false, error: 'CLAUDE_MEM_CONTEXT_SESSION_COUNT must be between 0 and 50' };
       }
     }
 
@@ -637,11 +740,25 @@ export class SettingsRoutes extends BaseRouteHandler {
       return { valid: false, error: `CLAUDE_MEM_OPENROUTER_REASONING_EFFORT must be empty or one of: ${OPENROUTER_REASONING_EFFORTS.join(', ')}` };
     }
 
+    if (settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT !== undefined
+      && !(typeof settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT === 'string' && settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT.trim() === '')
+      && !parseOpenAICompatReasoningEffort(settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT)) {
+      return { valid: false, error: `CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT must be empty or one of: ${OPENAI_COMPAT_REASONING_EFFORTS.join(', ')}` };
+    }
+
     if (settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING !== undefined
       && parseOpenAICompatReasoning(settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING) === undefined) {
       return { valid: false, error: 'CLAUDE_MEM_OPENAI_COMPAT_REASONING must be "off" (default) or "on"' };
     }
 
+    if (settings.CLAUDE_MEM_WORK_VIEW_AGENT !== undefined
+      && !(WORK_VIEW_AGENT_CHOICES as readonly string[]).includes(settings.CLAUDE_MEM_WORK_VIEW_AGENT)) {
+      return { valid: false, error: 'CLAUDE_MEM_WORK_VIEW_AGENT must be empty (follow CLAUDE_MEM_PROVIDER), "auto", "antigravity-cli", "claude-code", "codex", "gemini", "opencode", "api", "off", "disabled", or "all"' };
+    }
+    if (settings.CLAUDE_MEM_CORPUS_AGENT !== undefined
+      && !(CORPUS_AGENT_CHOICES as readonly string[]).includes(settings.CLAUDE_MEM_CORPUS_AGENT)) {
+      return { valid: false, error: `CLAUDE_MEM_CORPUS_AGENT must be empty (Claude Agent SDK) or ${CORPUS_AGENT_CHOICES.filter(Boolean).map(choice => JSON.stringify(choice)).join(', ')} (the selected openrouter / openai-compatible provider)` };
+    }
     if (settings.CLAUDE_MEM_WORK_VIEW_COPY_PROVIDER !== undefined
       && !['', 'openrouter', 'openai-compatible', 'off'].includes(settings.CLAUDE_MEM_WORK_VIEW_COPY_PROVIDER)) {
       return { valid: false, error: 'CLAUDE_MEM_WORK_VIEW_COPY_PROVIDER must be empty (follow the primary provider), "openrouter", "openai-compatible", or "off"' };
@@ -649,6 +766,11 @@ export class SettingsRoutes extends BaseRouteHandler {
     if (settings.CLAUDE_MEM_WORK_VIEW_COPY_MODEL !== undefined
       && (typeof settings.CLAUDE_MEM_WORK_VIEW_COPY_MODEL !== 'string' || settings.CLAUDE_MEM_WORK_VIEW_COPY_MODEL.length > 200)) {
       return { valid: false, error: 'CLAUDE_MEM_WORK_VIEW_COPY_MODEL must be a string of at most 200 characters' };
+    }
+    for (const key of ['CLAUDE_MEM_WORK_VIEW_CLAUDE_MODEL', 'CLAUDE_MEM_WORK_VIEW_CODEX_MODEL', 'CLAUDE_MEM_WORK_VIEW_GEMINI_MODEL', 'CLAUDE_MEM_WORK_VIEW_OPENCODE_MODEL', 'CLAUDE_MEM_WORK_VIEW_API_MODEL'] as const) {
+      if (settings[key] !== undefined && (typeof settings[key] !== 'string' || settings[key].length > 200)) {
+        return { valid: false, error: `${key} must be a string of at most 200 characters` };
+      }
     }
 
     if (settings.CLAUDE_MEM_OPENROUTER_SITE_URL) {
@@ -667,20 +789,6 @@ export class SettingsRoutes extends BaseRouteHandler {
         logger.debug('SETTINGS', 'Invalid Ollama endpoint URL', { url: settings.OLLAMA_ENDPOINT, error: error instanceof Error ? error.message : String(error) });
         return { valid: false, error: 'OLLAMA_ENDPOINT must be a valid URL (e.g., http://localhost:11434)' };
       }
-    }
-
-    if (settings.CLAUDE_MEM_OPENROUTER_BASE_URL) {
-      if (!isHttpUrl(settings.CLAUDE_MEM_OPENROUTER_BASE_URL)) {
-        logger.debug('SETTINGS', 'Invalid OpenRouter base URL protocol', { url: settings.CLAUDE_MEM_OPENROUTER_BASE_URL });
-        return { valid: false, error: 'CLAUDE_MEM_OPENROUTER_BASE_URL must be an HTTP(S) URL' };
-      }
-    }
-
-    // No preset-id check: the viewer posts the whole settings object, so a
-    // hand-edited unknown preset would 400 every later save, and the worker
-    // already reads an unknown preset as `custom`.
-    if (settings.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL && !isHttpUrl(settings.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL)) {
-      return { valid: false, error: 'CLAUDE_MEM_OPENAI_COMPAT_BASE_URL must be an HTTP(S) URL' };
     }
 
     if (settings.CLAUDE_MEM_CLOUD_SYNC_CONTENT_BATCH_SIZE) {

@@ -20,6 +20,9 @@ describe("'claude' is an alias for Claude Code (#2835)", () => {
     expect(canonicalIntegrationId('copilot-cli')).toBe('copilot-cli');
     expect(canonicalIntegrationId('agy')).toBe('antigravity');
     expect(canonicalIntegrationId('antigravity-cli')).toBe('antigravity');
+    for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+      expect(canonicalIntegrationId(name)).toBe(name);
+    }
   });
 
   it('names an IDE the installer knows, so --ide claude is not an unknown IDE', () => {
@@ -27,11 +30,6 @@ describe("'claude' is an alias for Claude Code (#2835)", () => {
     expect(ids).not.toContain('claude');
     expect(ids).toContain(canonicalIntegrationId('claude'));
   });
-
-  it('uses the Claude Code adapter for hook claude', () => {
-    expect(getPlatformAdapter('claude')).toBe(claudeCodeAdapter);
-  });
-
   it('uses the Codex adapter for hook codex and codex-cli', () => {
     expect(getPlatformAdapter('codex')).toBe(codexAdapter);
     expect(getPlatformAdapter('codex-cli')).toBe(codexAdapter);

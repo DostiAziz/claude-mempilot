@@ -53,7 +53,20 @@ export interface OpenAICompatPreset {
    * for endpoints that route or cache per conversation.
    */
   sessionHeader?: string;
+  /**
+   * How this endpoint is asked to skip thinking, when it ignores the
+   * OpenAI-compatible `reasoning: { enabled: false }` shape. Unset means that
+   * shape.
+   */
+  reasoningOff?: OpenAICompatReasoningOff;
 }
+
+/**
+ * How an endpoint is asked to skip thinking. `reasoning-disabled` is the
+ * OpenAI-compatible shape; `effort-none` is an OpenAI `reasoning_effort`,
+ * which some gateways honour when they ignore the former.
+ */
+export type OpenAICompatReasoningOff = 'reasoning-disabled' | 'effort-none';
 
 export const OPENAI_COMPAT_PRESETS: readonly OpenAICompatPreset[] = [
   {
@@ -84,6 +97,17 @@ export const OPENAI_COMPAT_PRESETS: readonly OpenAICompatPreset[] = [
     hint: 'API Route key; select a chat-completions model from your account catalog. Model ids are passed verbatim.',
   },
   {
+    id: 'modelgo',
+    label: 'ModelGo (modelgo.ai)',
+    baseUrl: 'https://api.modelgo.ai/v1',
+    // ModelGo keys expose the logical models enabled for that account. Do not
+    // guess one here: users should choose a chat-completions model returned by
+    // their authenticated GET /v1/models request.
+    defaultModel: '',
+    requiresApiKey: true,
+    hint: 'mgk_ key from console.modelgo.ai; choose a logical chat-completions model returned by api.modelgo.ai/v1/models.',
+  },
+  {
     id: 'opper',
     label: 'Opper (opper.ai)',
     baseUrl: 'https://api.opper.ai/v3/compat',
@@ -104,6 +128,16 @@ export const OPENAI_COMPAT_PRESETS: readonly OpenAICompatPreset[] = [
     hint: 'One Atlas Cloud key for vendor-prefixed model ids such as deepseek-ai/deepseek-v4-flash or zai-org/glm-5.3.',
   },
   {
+    id: 'popnow',
+    label: 'PopNow (popnow.ai)',
+    baseUrl: 'https://api.popnow.ai/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids end in a task suffix and are passed verbatim.
+    defaultModel: 'deepseek/v4-flash/chat',
+    requiresApiKey: true,
+    hint: 'One PopNow key for chat model ids such as deepseek/v4-flash/chat or moonshot/kimi-k3/chat.',
+  },
+  {
     id: 'runcrate',
     label: 'Runcrate (runcrate.ai)',
     baseUrl: 'https://api.runcrate.ai/v1',
@@ -112,6 +146,140 @@ export const OPENAI_COMPAT_PRESETS: readonly OpenAICompatPreset[] = [
     defaultModel: 'deepseek-ai/DeepSeek-V4.1-Flash',
     requiresApiKey: true,
     hint: 'rc_live_ key from runcrate.ai; vendor-prefixed open model ids such as deepseek-ai/DeepSeek-V4.1-Flash or zai-org/GLM-5.3.',
+  },
+  {
+    id: 'cheapaimodel',
+    label: 'cheapaimodel (cheapaimodel.ai)',
+    baseUrl: 'https://api.cheapaimodel.ai/v1',
+    // A small, fast open model for the same reason as NVIDIA's default:
+    // extraction is high volume. Ids are passed verbatim.
+    defaultModel: 'deepseek-v4-1-flash',
+    requiresApiKey: true,
+    hint: 'Key from console.cheapaimodel.ai; open model ids such as deepseek-v4-1-flash or glm-5.3.',
+  },
+  {
+    id: 'obscurify-ai',
+    label: 'Obscurify.ai (obscurify.ai)',
+    baseUrl: 'https://obscurify.ai/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids are vendor-prefixed and passed verbatim.
+    defaultModel: 'deepseek/deepseek-v4-flash',
+    requiresApiKey: true,
+    hint: 'sk-obs1_ key from obscurify.ai/account; vendor-prefixed model ids such as deepseek/deepseek-v4-flash or z-ai/glm-5.3. Obscurify says prompts and responses are not stored.',
+  },
+  {
+    id: 'standardcompute',
+    label: 'Standard Compute (standardcompute.com)',
+    baseUrl: 'https://api.stdcmpt.com/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids are vendor-prefixed and passed verbatim.
+    defaultModel: 'deepseek/deepseek-v4-flash',
+    requiresApiKey: true,
+    hint: 'Key from standardcompute.com/dashboard/api-keys; vendor-prefixed model ids such as deepseek/deepseek-v4-flash or z-ai/glm-5.3. US endpoint: https://us.stdcmpt.com/v1.',
+  },
+  {
+    id: 'uberllm',
+    label: 'UberLLM (uberllm.dev)',
+    baseUrl: 'https://api.uberllm.dev/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids are vendor-prefixed and passed verbatim.
+    defaultModel: 'deepseek/deepseek-v4.1-flash',
+    requiresApiKey: true,
+    hint: 'Key from uberllm.dev/dashboard/keys; vendor-prefixed model ids such as deepseek/deepseek-v4.1-flash or z-ai/glm-5.2, listed at api.uberllm.dev/v1/models.',
+  },
+  {
+    id: 'hopbase',
+    label: 'HopBase (hop-base.com)',
+    baseUrl: 'https://api.hop-base.com/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids are passed verbatim.
+    defaultModel: 'deepseek-v4.1-flash',
+    requiresApiKey: true,
+    hint: 'Key from the HopBase console; model ids such as deepseek-v4.1-flash or claude-haiku-5-5, as listed by GET api.hop-base.com/v1/models for your key.',
+  },
+  {
+    id: 'trustedrouter',
+    label: 'TrustedRouter (trustedrouter.com)',
+    baseUrl: 'https://api.trustedrouter.com/v1',
+    // A cheap, fast fixed model for the same reason as NVIDIA's default:
+    // extraction is high volume. trustedrouter/auto stays opt-in, since it
+    // routes each request to a model priced up to frontier rates. Ids are
+    // vendor-prefixed and passed verbatim.
+    defaultModel: 'deepseek/deepseek-v4-flash',
+    requiresApiKey: true,
+    hint: 'Key from trustedrouter.com; vendor-prefixed model ids such as deepseek/deepseek-v4-flash, or trustedrouter/auto to route per request (priced per routed model), listed at api.trustedrouter.com/v1/models.',
+  },
+  {
+    id: 'atmorouter',
+    label: 'AtmoRouter (atmorouter.dev)',
+    baseUrl: 'https://atmorouter.dev/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids carry a route prefix and are passed verbatim.
+    defaultModel: 'zai/glm-5.3-flash',
+    requiresApiKey: true,
+    hint: 'Key (ar-...) from Dashboard > API Keys at atmorouter.dev; route-prefixed model ids such as zai/glm-5.3-flash or zai/glm-5.3, listed at atmorouter.dev/v1/models.',
+  },
+  {
+    id: 'worldrouter',
+    label: 'WorldRouter (worldrouter.ai)',
+    baseUrl: 'https://inference-api.worldrouter.ai/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids are unprefixed and passed verbatim.
+    defaultModel: 'deepseek-v4-flash',
+    requiresApiKey: true,
+    hint: 'Key from worldrouter.ai; model ids such as deepseek-v4-flash or claude-haiku-5-5, listed at worldrouter.ai/models and by GET inference-api.worldrouter.ai/v1/models for your key.',
+  },
+  {
+    id: 'aigrow',
+    label: 'AIGROW (aigrow.gg)',
+    baseUrl: 'https://aigrow.gg/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids are unprefixed and passed verbatim.
+    defaultModel: 'claude-haiku-5.5',
+    requiresApiKey: true,
+    hint: 'Key (ag_...) from aigrow.gg; model ids such as claude-haiku-5.5 or gemini-3.8-flash, listed with prices by GET aigrow.gg/v1/models, no key needed.',
+  },
+  {
+    id: 'straitly',
+    label: 'Straitly (straitly.ai)',
+    baseUrl: 'https://api.straitly.ai/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids carry a vendor prefix where the catalog has one and
+    // are passed verbatim.
+    defaultModel: 'deepseek/deepseek-v4-1-flash-1017',
+    requiresApiKey: true,
+    hint: 'Key (sk-...) from the API keys page at straitly.ai; model ids such as deepseek/deepseek-v4-1-flash-1017 or claude-haiku-5-5, listed at straitly.ai/models and by GET api.straitly.ai/v1/models, no key needed.',
+  },
+  {
+    id: 'teamorouter',
+    label: 'TeamoRouter (teamorouter.com)',
+    baseUrl: 'https://api.teamorouter.com/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids are unprefixed and passed verbatim.
+    defaultModel: 'glm-5.3-flash',
+    requiresApiKey: true,
+    hint: 'Key from the API Keys page at teamorouter.com/dashboard; model ids such as glm-5.3-flash or deepseek-v4-flash, listed with prices by GET api.teamorouter.com/v1/models/pricing, no key needed.',
+  },
+  {
+    id: 'llmtr',
+    label: 'LLMTR (llmtr.com)',
+    baseUrl: 'https://llmtr.com/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. Ids carry a vendor prefix and are passed verbatim.
+    defaultModel: 'qwen/qwen3.8-flash',
+    requiresApiKey: true,
+    hint: 'Key from the API keys page at llmtr.com/dashboard/keys; vendor-prefixed model ids such as qwen/qwen3.8-flash or qwen/qwen3.8-max, listed by GET llmtr.com/v1/models, no key needed.',
+  },
+  {
+    id: 'synap',
+    label: 'Synap (synap402.com)',
+    baseUrl: 'https://synap402.com/v1',
+    // A cheap, fast model for the same reason as NVIDIA's default: extraction
+    // is high volume. It is also the model the free tier covers, so a new key
+    // works before any top-up. Ids are passed verbatim.
+    defaultModel: 'qwen3-coder-30b',
+    requiresApiKey: true,
+    hint: 'Key (sk-pool-...) from synap402.com/ai/account.html; model ids such as qwen3-coder-30b or qwen/qwen3-30b-a3b-instruct-2507, listed with prices by GET synap402.com/v1/models, no key needed.',
   },
   {
     id: 'deepseek',
@@ -124,17 +292,20 @@ export const OPENAI_COMPAT_PRESETS: readonly OpenAICompatPreset[] = [
   {
     id: 'opencode-go',
     label: 'OpenCode Go (opencode.ai)',
-    baseUrl: 'https://opencode.ai/zen/go/v1',
+    baseUrl: 'https://opencode.ai/inference/go/openai/v1',
     defaultModel: 'kimi-k3',
     requiresApiKey: true,
-    hint: 'OpenCode Go subscription key; model ids from opencode.ai/zen/go/v1/models.',
+    hint: 'OpenCode Go subscription key; model ids from opencode.ai/inference/go/openai/v1/models.',
     // Go answers 400 without it (#4581).
     sessionHeader: 'x-opencode-session',
+    // Go ignores `reasoning: { enabled: false }` and keeps thinking; an OpenAI
+    // `reasoning_effort` is the shape that turns it off there.
+    reasoningOff: 'effort-none',
   },
   {
     id: 'opencode-zen',
     label: 'OpenCode Zen (opencode.ai)',
-    baseUrl: 'https://opencode.ai/zen/v1',
+    baseUrl: 'https://opencode.ai/inference/openai/v1',
     defaultModel: '',
     requiresApiKey: true,
     hint: 'Zen key. Only models Zen serves on /chat/completions work here.',
@@ -196,6 +367,14 @@ export const OPENAI_COMPAT_PRESETS: readonly OpenAICompatPreset[] = [
     hint: 'Local and free. Ships no default model, so nothing is auto-loaded that the user did not ask for (#2393).',
   },
   {
+    id: 'rapidmlx',
+    label: 'Rapid-MLX (local, Apple Silicon)',
+    baseUrl: 'http://localhost:8000/v1',
+    defaultModel: '',
+    requiresApiKey: false,
+    hint: 'Local Apple Silicon server. Set the model id from /v1/models.',
+  },
+  {
     id: 'vllm',
     label: 'vLLM (self-hosted)',
     baseUrl: 'http://localhost:8000/v1',
@@ -214,6 +393,19 @@ export const OPENAI_COMPAT_PRESETS: readonly OpenAICompatPreset[] = [
 ] as const;
 
 export const DEFAULT_OPENAI_COMPAT_PRESET_ID = 'custom';
+
+/**
+ * Operator override of the implicit default chain (last served model, then the
+ * preset default): empty keeps it, `none` removes both, any other id replaces
+ * both verbatim.
+ * Shared with `npx claude-mem doctor` so a disabled default is never reported
+ * as available.
+ */
+export function resolvePresetDefaultModel(rawOverride: string | undefined, presetDefault: string): string {
+  const override = (rawOverride ?? '').trim();
+  if (override.toLowerCase() === 'none') return '';
+  return override || presetDefault;
+}
 
 /**
  * Look up a preset by id. An unknown or empty id resolves to `custom` rather

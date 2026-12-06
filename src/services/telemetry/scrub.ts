@@ -32,6 +32,8 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
   'runtime_mode',
   'trigger',
   'count',
+  // How many worker_started / worker_stopped the daily event stands in for.
+  'restart_count',
   'has_summary',
   'is_update',
   // Install funnel shape — install_method is a package-manager enum parsed
@@ -42,7 +44,7 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
   // user code (those never enter any event property).
   'stage',
   // phase is the installer OAuth pairing phase, a closed enum
-  // (login | enrollment | deferred) on installer_oauth_timeout and
+  // (login | enrollment) on installer_oauth_timeout and
   // installer_oauth_start_failed.
   'phase',
   'install_method',
@@ -203,6 +205,10 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
   // context_injected_rollup aggregation fields:
   'total_tokens',
   'avg_tokens',
+  // context_read_timed_out: read_method is a closed enum of context-reader
+  // method names (ContextReadMethods), queue_wait_ms an integer duration.
+  'read_method',
+  'queue_wait_ms',
   // skill_invoked — closed skill identity only. skill_id is a first-party
   // plugin/skills/ name or `other`; skill_source is first_party | third_party;
   // skill_trigger is tool | prompt. Never a third-party skill name, never
@@ -231,10 +237,72 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
     ...['ok', 'error', 'excluded', 'disabled', 'unknown'].map(outcome => `${source}_${operation}_${outcome}_count`),
   ])),
   // work_view_opened / work_view_switched — which My Work viewer page is on
-  // screen, as the viewer's own closed page ids (setup | work | rules | suggested | past-focus).
+  // screen, as the viewer's own closed page ids (WORK_VIEW_USAGE_VIEWS in src/shared/work-view-pages.ts).
   // Never a request title, prompt, observation, file path, or search text.
   'view',
   'previous_view',
+  // Which viewer sent the event, and the host it was opened on. Closed enum
+  // plus a hostname (no path, no user). Local is the worker; hosted is work.cmem.ai.
+  'viewer_host',
+  'hostname',
+  // work_view_hosted_plans_viewed — the Cloud Sync plan setup kept, as the setup
+  // funnel's closed enum (cloud_sync_monthly | cloud_sync_annual). Never a price,
+  // an account, or a checkout link.
+  'cloud_sync_offer',
+  // auto_update_applied / auto_update_failed (src/services/auto-update/auto-update-apply.ts):
+  // from_version and to_version are claude-mem release versions, failure_stage
+  // and restore_result the supervisor's own closed enums
+  // (AutoUpdateApplyFailureStage, AutoUpdateRestoreResult). Never a path, a
+  // log line or an error message.
+  'from_version',
+  'to_version',
+  'failure_stage',
+  'restore_result',
+  // corpus_used / feature_used / mcp_tool_used / cli_command / messages_*.
+  // Closed enums, counts and booleans. Never a corpus name, question, answer,
+  // project, path, phone number, contact name or message.
+  'corpus_action',
+  'feature',
+  'transport',
+  'has_project',
+  'has_types',
+  'has_concepts',
+  'has_files',
+  'has_query',
+  'has_date_range',
+  'has_description',
+  'type_count',
+  'concept_count',
+  'file_count',
+  'requested_limit',
+  'token_estimate',
+  'was_primed',
+  'forced',
+  'previous_observation_count',
+  'primed_count',
+  'observations_sent',
+  'observations_matching',
+  'observations_in_corpus',
+  'observations_truncated',
+  'question_length',
+  'source',
+  'message_count',
+  'is_group',
+  'chat_count',
+  'group_count',
+  'direct_count',
+  'focused_count',
+  'windows_sent',
+  'windows_skipped',
+  'include_direct',
+  'has_focus',
+  'has_default_focus',
+  'dry_run',
+  'contact_count',
+  'line_count',
+  'setting',
+  'worker_reachable',
+  'access',
 ]);
 
 const MAX_STRING_LENGTH = 200;
@@ -251,6 +319,12 @@ function copyAllowedProperties(
   for (const key of Object.keys(props)) {
     if (!ALLOWED_PROPERTY_KEYS.has(key)) continue;
     const value = props[key];
+    if (key === 'hostname' && typeof value === 'string' && /^[a-z0-9.-]{1,253}$/i.test(value)) {
+      // The viewer host is the field. The error redactor would turn a loopback
+      // address into [REDACTED], which is the opposite of what this field is for.
+      scrubbed[key] = value.toLowerCase();
+      continue;
+    }
     if (typeof value === 'string') {
       const truncated = value.length > MAX_STRING_LENGTH ? value.slice(0, MAX_STRING_LENGTH) : value;
       // Allowed keys are supposed to be enums/counters, but a call site can

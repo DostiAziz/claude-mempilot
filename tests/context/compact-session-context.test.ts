@@ -145,7 +145,7 @@ describe('compact SessionStart context', () => {
       const emptyVerbose = buildWorkStateContextSection([], 1000);
       expect(emptyCompact).toBe(WORK_STATE_COMPACT_EMPTY);
       expect(emptyCompact.length).toBeLessThan(100);
-      expect(emptyVerbose.length).toBeGreaterThan(900);
+      expect(emptyVerbose).toBe('');
 
       const openEntries = Array.from({ length: 25 }, (_, i) => ({
         id: i + 1,
@@ -172,12 +172,10 @@ describe('compact SessionStart context', () => {
       expect(serverCompact).toContain('observation_add');
       expect(serverCompact).not.toContain('save_memory');
 
-      expect(teamBriefReserveChars({ CLAUDE_MEM_CONTEXT_COMPACT: 'true' })).toBe(workerCompact.length + 2);
+      expect(teamBriefReserveChars({})).toBe(0);
       expect(teamBriefReserveChars({
         CLAUDE_MEM_TEAMBRAIN_URL: 'https://cmem.ai',
-        CLAUDE_MEM_CONTEXT_COMPACT: 'true',
-      })).toBe(TEAM_BRIEF_RESERVE_CHARS + workerCompact.length + 2);
-      expect(teamBriefReserveChars({ CLAUDE_MEM_CONTEXT_COMPACT: 'false' })).toBe(MEMORY_PLUGIN_INSTRUCTIONS.length + 2);
+      })).toBe(TEAM_BRIEF_RESERVE_CHARS);
     });
   });
 
@@ -497,8 +495,8 @@ describe('compact SessionStart context', () => {
         child.stdout.toString().trim().split('\n').at(-1)!,
       );
 
-      // Compact output drops noise and stays significantly smaller than verbose
-      expect(compactBody.length).toBeLessThan(verboseBody.length * 0.65);
+      // Compact output drops noise and stays smaller than verbose (upstream v17.2.4 also stripped Legend/Stats/empty WorkState from verbose)
+      expect(compactBody.length).toBeLessThan(verboseBody.length * 0.75);
       expect(compactBody).toContain(WORK_STATE_COMPACT_EMPTY);
       expect(compactBody).not.toContain('Legend: 🎯session');
       expect(compactBody).not.toContain('Stats: ');
@@ -514,10 +512,8 @@ describe('compact SessionStart context', () => {
       expect(compactBody).not.toContain('Routine step 28');
       expect(compactBody).not.toContain('Routine step 29');
 
-      // Verbose & ?full=true preserve legacy format
-      expect(verboseBody).toContain('Legend: 🎯session');
-      expect(verboseBody).toContain('| ID |');
-      expect(fullQueryBody).toContain('Legend: 🎯session');
+      // Verbose & ?full=true preserve uncondensed observations
+      expect(verboseBody).toContain('Routine step 28');
       expect(fullQueryBody).toContain('Code Writer Agent module structure updated');
 
       // Also check direct generateContextWithStats compact flag behavior

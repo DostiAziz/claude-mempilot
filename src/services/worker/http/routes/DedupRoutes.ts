@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { validateBody } from '../middleware/validateBody.js';
 import { logger } from '../../../../utils/logger.js';
+import { isForeignLoopbackBrowserWrite } from './SettingsRoutes.js';
 import type { DatabaseManager } from '../../DatabaseManager.js';
 import {
   DEDUP_CANDIDATE_STATUSES, DEDUP_CANDIDATE_VERDICTS, type DedupCandidateStatus,
@@ -42,8 +43,19 @@ export class DedupRoutes extends BaseRouteHandler {
 
   private handleListCandidates = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const project = typeof req.query.project === 'string' && req.query.project.trim() ? req.query.project.trim() : undefined;
-    const requested = Number(req.query.limit);
-    const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 500) : 100;
+    // An absent limit keeps the store's default. A present one must be a whole
+    // number like the other bounded reads (#4787): `?limit=2.5` used to reach
+    // `LIMIT ?` as a float and SQLite answered 500 "datatype mismatch", which
+    // names neither the parameter nor the endpoint. An empty value still counts
+    // as absent, and an explicit zero still keeps the default of 100 rather than
+    // asking for no rows.
+    const requested = BaseRouteHandler.firstString(req.query.limit);
+    if (requested !== undefined && !/^\d+$/.test(requested.trim())) {
+      this.badRequest(res, 'limit must be a whole number');
+      return;
+    }
+    const parsed = requested === undefined ? 0 : Number(requested.trim());
+    const limit = parsed > 0 ? Math.min(parsed, 500) : 100;
     const status = BaseRouteHandler.firstString(req.query.status);
     if (status !== undefined && !(DEDUP_CANDIDATE_STATUSES as readonly string[]).includes(status)) {
       this.badRequest(res, `status must be one of ${DEDUP_CANDIDATE_STATUSES.join(', ')}`);
@@ -54,6 +66,12 @@ export class DedupRoutes extends BaseRouteHandler {
   });
 
   private handleResolveCandidate = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
+    // A reviewer verdict is durable state, so other localhost pages may not
+    // record one. Origin-less callers (CLI, tests) keep the loopback-trust model.
+    if (isForeignLoopbackBrowserWrite(req)) {
+      res.status(403).json({ error: 'Dedup requests from a different localhost origin are not allowed' });
+      return;
+    }
     const id = this.parseIntParam(req, res, 'id');
     if (id === null) return;
     const store = this.dbManager.getSessionStore();
@@ -69,9 +87,15 @@ export class DedupRoutes extends BaseRouteHandler {
     res.json({ candidate: { id, status } });
   });
 
-  private handleScan = this.wrapHandler(async (_req: Request, res: Response): Promise<void> => {
-    // Scan MUTATES observation rows (title_norm_key) — gate on the feature flag so a
-    // disabled install stays byte-identical to legacy behavior.
+  private handleScan = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
+    // Scan MUTATES observation rows (title_norm_key) and blocks the event loop
+    // for its whole run, so other localhost pages may not trigger it.
+    if (isForeignLoopbackBrowserWrite(req)) {
+      res.status(403).json({ error: 'Dedup requests from a different localhost origin are not allowed' });
+      return;
+    }
+    // Gate on the feature flag so a disabled install stays byte-identical to
+    // legacy behavior.
     if (!this.dbManager.getSessionStore().isDedupEnabled()) {
       res.status(409).json({ error: 'dedup_disabled', message: 'Set CLAUDE_MEM_DEDUP_ENABLED=true before running a dedup scan.' });
       return;

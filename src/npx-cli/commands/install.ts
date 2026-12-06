@@ -1,20 +1,23 @@
 import * as p from '@clack/prompts';
 import { styleText } from 'node:util';
-import { randomUUID } from 'crypto';
 import { spawnSync } from 'child_process';
-import { loadTelemetryConfig, saveTelemetryConfig } from '../../services/telemetry/consent.js';
+import { explainTelemetryConsent, loadTelemetryConfig, recordTelemetryDecision, resolveTelemetryConsent } from '../../services/telemetry/consent.js';
 import { captureCliEvent } from '../../services/telemetry/cli-telemetry.js';
 import { spawnHidden } from '../../shared/spawn.js';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'fs';
+import { applyConfiguredSkillSelection, readDisabledSkills, skillSelectionFailureMessage } from '../../shared/skill-selection.js';
+import { RUNTIME_REQUIRED_SKILLS } from '../../shared/runtime-skills.js';
+import type { SetupInstallCatalog, SetupInstallSelection, SetupMode } from '../../shared/setup-install.js';
 import { readProjectAttribution, replaceOwnedFiles } from '../../shared/owned-file-install.js';
 import { homedir, hostname } from 'os';
 import { dirname, join } from 'path';
-import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
+import { CANONICAL_CLOUD_SYNC_HUB_URL, SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
 import { resolveDbPath, USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { updateSettingsDocument } from '../../shared/settings-document.js';
 import { loadClaudeMemEnv, saveClaudeMemEnv } from '../../shared/EnvManager.js';
 import { ensureWorkerStarted, getLastWorkerBootFailure, type WorkerStartResult } from '../../services/worker-spawner.js';
-import { formatHostForUrl } from '../../shared/worker-utils.js';
+import { getInstalledPluginPath } from '../../services/integrations/OpenCodeInstaller.js';
+import { clearPortCache, formatHostForUrl, workerAuthHeaders } from '../../shared/worker-utils.js';
 import {
   ensureBun,
   ensureUv,
@@ -46,7 +49,7 @@ import {
   PROVIDER_PROMPT_MESSAGE,
 } from '../cmem-pro-costs.js';
 import { clearProFallback, isCmemGatewayUrl } from '../../shared/cmem-gateway.js';
-import { PRO_TRIAL_LABEL, PRO_TRIAL_PITCH, proTrialUrl } from '../../shared/pro-promo.js';
+import { PRO_TRIAL_LABEL, proTrialUrl } from '../../shared/pro-promo.js';
 import {
   buildAnthropicMaxLocalSettings,
   buildCmemActivationSettings,
@@ -58,9 +61,11 @@ import {
 } from '../cmem-memory-credentials.js';
 import { parseTeamBrainTeamRef, type TeamBrainTeamRef } from '../../shared/teambrain.js';
 import { relayedLine } from '../../shared/relayed-text.js';
-import { endSetupSession, INITIAL_SETUP_STATE, readSetupState, startSetupSession, writeSetupState } from '../../shared/setup-state.js';
+import { endSetupSession, hasProConfiguration, INITIAL_SETUP_STATE, readSetupState, readSetupTelemetryContext, startSetupSession, writeSetupState } from '../../shared/setup-state.js';
+import { CLOUD_SYNC_SETUP_CONTRACT, PRIVATE_WORK_VIEW_URL, SETUP_DEVICE_CODE_PATTERN, isSetupId, setupCloudSyncOffer, type SetupCloudSyncOffer } from '../../shared/setup-funnel.js';
 import { intentCredentialHeaders, readIntentCredentials } from '../../shared/intent-credentials.js';
-import { runBrowserSetup, settingsChangesNeedingRestart, shouldUseBrowserSetup, waitForBackgroundWorkToFinish, type BrowserSetupOutcome } from '../install/browser-setup.js';
+import { restartWorkerToPickUpCloudSync, workerSyncStatus } from '../install/worker-sync-restart.js';
+import { AGENT_BROWSER_SETUP_HINT, createPairingCheckout, runBrowserSetup, settingsChangesNeedingRestart, shouldPrintAgentBrowserSetupHint, shouldUseBrowserSetup, waitForBackgroundWorkToFinish, type BrowserSetupOutcome } from '../install/browser-setup.js';
 
 function getSetting<K extends keyof SettingsDefaults>(key: K): SettingsDefaults[K] {
   return SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH)[key];
@@ -161,21 +166,38 @@ import {
   readPluginVersion,
   writeJsonFileAtomic,
 } from '../utils/paths.js';
-import { prunePluginCacheSafely } from '../utils/prune-cache.js';
+import { describeProcessNameOverride, describePrunedVersion, prunePluginCacheSafely } from '../utils/prune-cache.js';
+import { isUserScopeRegistration } from '../../shared/claude-code-plugin-paths.js';
 import { readJsonSafe } from '../../utils/json-utils.js';
+import {
+  clearClaudeAutoMemoryOverride,
+  forgetClaudeAutoMemoryOwnership,
+  ownsClaudeAutoMemoryOverride,
+  recordClaudeAutoMemoryOwnership,
+} from '../utils/claude-auto-memory.js';
 import { readFlatSettings } from '../utils/settings.js';
-import { shutdownWorkerAndWait, type ShutdownBlocker } from '../../services/install/shutdown-helper.js';
+import { shutdownWorkerAndWait, WORKER_EXIT_WAIT_MS, type ShutdownBlocker } from '../../services/install/shutdown-helper.js';
 import { holdSpawnLock, SPAWN_LOCK_STALE_MS } from '../../shared/worker-spawn-gate.js';
 import { readOwnedWorkerPidInfo, type PidInfo } from '../../supervisor/process-registry.js';
 import { isWorkerAutostartDisabled } from '../../shared/worker-autostart.js';
+import { isInstallRunByAutoUpdate } from '../../shared/auto-update-install-run.js';
+import { stripLegacyClaudeMemAliasUnlessSkipped } from './uninstall.js';
 import { detectInstalledIDEs } from './ide-detection.js';
 import { initialIDESelection } from './ide-detection.js';
+import { isSafeBrowserUrl } from '../utils/browser-url.js';
 import { canonicalIntegrationId } from '../../shared/integration-id.js';
 import { checkWindowsGitBash } from '../utils/windows-git-bash-preflight.js';
 import { claudeCodeVersionTooOldWarning, detectClaudeCodeVersion } from '../install/claude-code-version.js';
 import { ensureLauncherOnPath, ensureLocalBinOnShellPath } from '../../launcher/install-launcher.js';
 
-function registerMarketplace(): void {
+/**
+ * Records the thedotmack marketplace in Claude Code's known_marketplaces.json
+ * on every install and update. Exported, as registerPlugin is, so tests pin
+ * what it writes (tests/services/auto-update/auto-update-check.test.ts). The
+ * auto-updater leaves an entry this would not write as it is
+ * (auto-update-check.ts claudeMemMarketplaceEntryDifference).
+ */
+export function registerMarketplace(): void {
   const knownMarketplaces = readJsonSafe<Record<string, any>>(knownMarketplacesPath(), {});
 
   knownMarketplaces['thedotmack'] = {
@@ -185,14 +207,47 @@ function registerMarketplace(): void {
     },
     installLocation: marketplaceDirectory(),
     lastUpdated: new Date().toISOString(),
-    autoUpdate: true,
+    autoUpdate: claudeCodeBackgroundUpdateToRegister(knownMarketplaces['thedotmack']),
   };
 
   ensureDirectoryExists(pluginsDirectory());
   writeJsonFileAtomic(knownMarketplacesPath(), knownMarketplaces);
 }
 
-function registerPlugin(version: string): void {
+/**
+ * The autoUpdate registerMarketplace records for Claude Code's background
+ * update of the thedotmack marketplace: an existing entry's autoUpdate as it
+ * is, unset included, and true for a new entry, what every install recorded
+ * before claude-mem had its own updater. The installer never turns it off.
+ * Only the worker does (auto-update-check.ts settleClaudeCodeBackgroundUpdate),
+ * once its own updater has shown it works on this machine: a check read the
+ * promoted file and npm's metadata from here, and npx is on the worker's PATH.
+ * Nothing the installer can read shows either, and turning Claude Code's update
+ * off where claude-mem's cannot work would leave the install with no updater.
+ * Keeping an existing value also keeps a false the worker wrote, so an update,
+ * the auto-updater's own installer run included, never turns Claude Code's
+ * update back on.
+ */
+function claudeCodeBackgroundUpdateToRegister(existingEntry: unknown): unknown {
+  const isEntry = typeof existingEntry === 'object' && existingEntry !== null && !Array.isArray(existingEntry);
+  return isEntry ? (existingEntry as Record<string, unknown>).autoUpdate : true;
+}
+
+/**
+ * Every install writes this entry, for every host (the task list in
+ * runInstallCommandInner registers the plugin whatever --ide selects). The
+ * auto-updater reads its presence as "still installed" (auto-update-check.ts
+ * readClaudeCodePluginState), which tests pin against this function.
+ *
+ * Only the user-scope entry is this installer's (claude-code-plugin-paths.ts
+ * isUserScopeRegistration): it replaces that one, where it was, or adds it
+ * when there is none. Every other entry of claude-mem@thedotmack, a project's
+ * or a local install Claude Code registered at a version of its own, is kept
+ * exactly as read and in its place, so an update, including an unattended
+ * one the auto-updater runs, never unregisters it. Any further user-scope
+ * entry is dropped, as before: an install has one.
+ */
+export function registerPlugin(version: string): void {
   const installedPlugins = readJsonSafe<Record<string, any>>(installedPluginsPath(), {});
 
   if (!installedPlugins.version) installedPlugins.version = 2;
@@ -200,16 +255,23 @@ function registerPlugin(version: string): void {
 
   const cachePath = pluginCacheDirectory(version);
   const now = new Date().toISOString();
+  const userScopeEntry = {
+    scope: 'user',
+    installPath: cachePath,
+    version,
+    installedAt: now,
+    lastUpdated: now,
+  };
 
-  installedPlugins.plugins['claude-mem@thedotmack'] = [
-    {
-      scope: 'user',
-      installPath: cachePath,
-      version,
-      installedAt: now,
-      lastUpdated: now,
-    },
-  ];
+  const registered: unknown = installedPlugins.plugins['claude-mem@thedotmack'];
+  const entriesAsRead: unknown[] = Array.isArray(registered) ? registered : [];
+  const userScopeIndex = entriesAsRead.findIndex(isUserScopeRegistration);
+  installedPlugins.plugins['claude-mem@thedotmack'] = userScopeIndex === -1
+    ? [...entriesAsRead, userScopeEntry]
+    : entriesAsRead.flatMap((entry, index) => {
+        if (index === userScopeIndex) return [userScopeEntry];
+        return isUserScopeRegistration(entry) ? [] : [entry];
+      });
 
   writeJsonFileAtomic(installedPluginsPath(), installedPlugins);
 }
@@ -233,7 +295,8 @@ function enablePluginInClaudeSettings(): void {
  *
  * Idempotent: only writes when not already set, preserves existing env vars and other
  * settings keys, and merges atomically. Returns true when a write happened (for the
- * caller to surface in the install summary).
+ * caller to surface in the install summary). A write is recorded in
+ * ~/.claude-mem/settings.json so uninstall removes only a value claude-mem set.
  */
 export function disableClaudeAutoMemory(): boolean {
   const settings = readJsonSafe<Record<string, any>>(claudeSettingsPath(), {});
@@ -243,14 +306,29 @@ export function disableClaudeAutoMemory(): boolean {
     return false;
   }
 
+  recordClaudeAutoMemoryOwnership();
   settings.env = { ...env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
-  writeJsonFileAtomic(claudeSettingsPath(), settings);
+  try {
+    writeJsonFileAtomic(claudeSettingsPath(), settings);
+  } catch (error: unknown) {
+    // A record without the key would let a later uninstall remove a "1" the
+    // user sets by hand afterwards.
+    forgetClaudeAutoMemoryOwnership();
+    throw error;
+  }
   return true;
+}
+
+/** The browser checkbox is a reversible setting, including on reinstallation. */
+export function enableClaudeAutoMemory(): void {
+  const settings = readJsonSafe<Record<string, any>>(claudeSettingsPath(), {});
+  if (clearClaudeAutoMemoryOverride(settings)) writeJsonFileAtomic(claudeSettingsPath(), settings);
+  if (ownsClaudeAutoMemoryOverride()) forgetClaudeAutoMemoryOwnership();
 }
 
 type ClaudeAutoMemoryChoice = 'disable' | 'leave-enabled' | 'not-applicable';
 
-async function resolveClaudeAutoMemoryChoice(
+export async function resolveClaudeAutoMemoryChoice(
   selectedIDEs: string[],
   options: InstallOptions,
 ): Promise<ClaudeAutoMemoryChoice> {
@@ -261,6 +339,9 @@ async function resolveClaudeAutoMemoryChoice(
   if (options.disableAutoMemory) {
     return 'disable';
   }
+
+  // Updating never changes or re-asks this optional preference.
+  if (options.update) return 'not-applicable';
 
   if (!isInteractive) {
     return 'leave-enabled';
@@ -370,6 +451,130 @@ export function makeIDETask(ideId: string, summary: InstallSummary, dshProfile?:
             return `Kimi Code: hooks + MCP installed ${styleText('green', 'OK')}`;
           }
           return `Kimi Code: hooks installed; MCP setup failed — run \`npx claude-mem kimi install\` ${styleText('yellow', '!')}`;
+        },
+      };
+    }
+
+    case 'devin': {
+      return {
+        title: 'Devin: installing hooks + MCP',
+        task: async (message) => {
+          message('Loading Devin installer…');
+          const { installDevinHooks, configureDevinMcp } = await import('../../services/integrations/DevinHooksInstaller.js');
+          message('Installing Devin hooks…');
+          const { result, output } = await bufferConsole(async () => installDevinHooks());
+          if (result !== 0) {
+            recordFailure('Devin: hook installation failed', output);
+            return `Devin: hook installation failed ${styleText('red', 'FAIL')}`;
+          }
+          message('Configuring Devin MCP…');
+          const { result: mcpResult, output: mcpOutput } = await bufferConsole(async () => configureDevinMcp());
+          if (mcpResult === 0) {
+            return `Devin: hooks + MCP installed ${styleText('green', 'OK')}`;
+          }
+          installerError(ErrorSeverity.WARN_CONTINUE, {
+            component: 'devin',
+            ide: 'devin',
+            phase: 'ide-install',
+            cause: new Error('Devin hooks installed, but MCP setup failed.'),
+            remediation: 'Fix the problem named above, then run `npx claude-mem devin install`.',
+            details: mcpOutput,
+          }, summary);
+          return `Devin: hooks installed; MCP setup failed — run \`npx claude-mem devin install\` ${styleText('yellow', '!')}`;
+        },
+      };
+    }
+
+    case 'zcode': {
+      return {
+        title: 'ZCode: installing hooks + MCP',
+        task: async (message) => {
+          message('Loading ZCode installer…');
+          const { installZCode, readZCodeStatus } = await import('../../services/integrations/ZCodeHooksInstaller.js');
+          message('Installing ZCode hooks + MCP…');
+          const { result, output } = await bufferConsole(async () => installZCode());
+          if (result !== 0) {
+            recordFailure('ZCode: hooks + MCP installation failed', output);
+            return `ZCode: hooks + MCP installation failed ${styleText('red', 'FAIL')}`;
+          }
+          // Ask the status function, not the printed text: a run without a
+          // terminal buffers no output, so a phrase match never fires there.
+          if (readZCodeStatus().status === 'disabled') {
+            installerError(ErrorSeverity.WARN_CONTINUE, {
+              component: 'zcode',
+              ide: 'zcode',
+              phase: 'ide-install',
+              cause: new Error('ZCode hooks installed, but hooks.enabled is false in config.json.'),
+              remediation: 'Set hooks.enabled to true in ~/.zcode/cli/config.json, then start a new ZCode session.',
+              details: output,
+            }, summary);
+            return `ZCode: hooks + MCP installed, but hooks.enabled is false ${styleText('yellow', '!')}`;
+          }
+          return `ZCode: hooks + MCP installed ${styleText('green', 'OK')}`;
+        },
+      };
+    }
+
+    case 'mcode': {
+      return {
+        title: 'MiniMax Code: installing hooks + MCP',
+        task: async (message) => {
+          message('Loading MiniMax Code installer…');
+          const { installMCode, readMCodeStatus } = await import('../../services/integrations/MCodeHooksInstaller.js');
+          message('Installing MiniMax Code hooks + MCP…');
+          const { result, output } = await bufferConsole(async () => installMCode());
+          if (result !== 0) {
+            recordFailure('MiniMax Code: hooks + MCP installation failed', output);
+            return `MiniMax Code: hooks + MCP installation failed ${styleText('red', 'FAIL')}`;
+          }
+          // The installer keeps a user's "enabled": false, and its warning is
+          // buffered away, so ask the status function like the ZCode task does.
+          if (readMCodeStatus().status === 'disabled') {
+            installerError(ErrorSeverity.WARN_CONTINUE, {
+              component: 'mcode',
+              ide: 'mcode',
+              phase: 'ide-install',
+              cause: new Error('MiniMax Code hooks installed, but "enabled" is false in hooks.json.'),
+              remediation: 'Set "enabled": true in ~/.minimax/hooks.json (or $MINIMAX_DATA_DIR/hooks.json), then start a new MiniMax Code session.',
+              details: output,
+            }, summary);
+            return `MiniMax Code: hooks + MCP installed, but hooks are disabled ${styleText('yellow', '!')}`;
+          }
+          return `MiniMax Code: hooks + MCP installed ${styleText('green', 'OK')}`;
+        },
+      };
+    }
+
+    case 'muse-code': {
+      return {
+        title: 'Muse Code: installing hooks + MCP',
+        task: async (message) => {
+          message('Loading Muse Code installer…');
+          const { installMuseCode } = await import('../../services/integrations/MuseCodeHooksInstaller.js');
+          message('Installing Muse Code hooks + MCP…');
+          const { result, output } = await bufferConsole(async () => installMuseCode());
+          if (result !== 0) {
+            recordFailure('Muse Code: hooks + MCP installation failed', output);
+            return `Muse Code: hooks + MCP installation failed ${styleText('red', 'FAIL')}`;
+          }
+          return `Muse Code: hooks + MCP installed ${styleText('green', 'OK')}`;
+        },
+      };
+    }
+
+    case 'atomcode': {
+      return {
+        title: 'AtomCode: installing hooks + MCP',
+        task: async (message) => {
+          message('Loading AtomCode installer…');
+          const { installAtomCode } = await import('../../services/integrations/AtomCodeHooksInstaller.js');
+          message('Installing AtomCode hooks + MCP…');
+          const { result, output } = await bufferConsole(async () => installAtomCode());
+          if (result !== 0) {
+            recordFailure('AtomCode: hooks + MCP installation failed', output);
+            return `AtomCode: hooks + MCP installation failed ${styleText('red', 'FAIL')}`;
+          }
+          return `AtomCode: hooks + MCP installed ${styleText('green', 'OK')}`;
         },
       };
     }
@@ -556,7 +761,9 @@ export function makeIDETask(ideId: string, summary: InstallSummary, dshProfile?:
             recordFailure('Codex CLI: integration setup failed', output);
             return `Codex CLI: integration setup failed ${styleText('red', 'FAIL')}`;
           }
-          return `Codex CLI: hooks marketplace registered ${styleText('green', 'OK')}`;
+          // The installer's own text with this step is buffered away on success, and Codex
+          // skips an untrusted hook without saying so (#6419).
+          return `Codex CLI: hooks registered ${styleText('green', 'OK')} — trust them once in interactive ${styleText('bold', 'codex')} when it asks, or with ${styleText('bold', '/hooks')} (${styleText('bold', 'codex exec')} skips untrusted hooks)`;
         },
       };
     }
@@ -579,9 +786,11 @@ export function makeIDETask(ideId: string, summary: InstallSummary, dshProfile?:
     }
 
     case 'copilot-cli':
+    case 'copilot-vscode':
     case 'goose':
     case 'roo-code':
-    case 'warp': {
+    case 'warp':
+    case 'zed': {
       const allIDEs = detectInstalledIDEs();
       const ideInfo = allIDEs.find((i) => i.id === ideId);
       const ideLabel = ideInfo?.label ?? ideId;
@@ -629,11 +838,26 @@ async function setupIDEs(selectedIDEs: string[], summary: InstallSummary, dshPro
     installerError(ErrorSeverity.ABORT, {
       component: 'all-ides',
       phase: 'ide-install',
-      cause: new Error(`All ${selectedIDEs.length} selected IDE integrations failed.`),
+      cause: new Error(`All ${selectedIDEs.length} selected agent integrations failed.`),
     }, summary);
   }
 
   return summary.failedIDEs;
+}
+
+/** Enable the selected host after sync setup provisioned the common local runtime. */
+export async function installSyncCaptureHost(host: string): Promise<void> {
+  if (host === 'gemini-cli') {
+    const { handleGeminiCommand } = await import('../../services/integrations/GeminiHooksInstaller.js');
+    if (await handleGeminiCommand('install') !== 0) throw new Error('Could not configure Gemini CLI hooks.');
+    return;
+  }
+  if (host === 'claude-code') {
+    registerMarketplace();
+    registerPlugin(readPluginVersion());
+    enablePluginInClaudeSettings();
+  }
+  await setupIDEs([host === 'antigravity-cli' ? 'antigravity' : host], createInstallSummary());
 }
 
 function applyClaudeCodePathSetupIfNeeded(): void {
@@ -703,7 +927,7 @@ async function promptForIDESelection(): Promise<string[]> {
   const detected = detectedIDEs.filter((ide) => ide.detected);
 
   if (detected.length === 0) {
-    log.warn('No supported IDEs detected — pick the one(s) you plan to use.');
+    log.warn('No supported agents detected — pick the one(s) you plan to use.');
   }
 
   const options = detectedIDEs.map((ide) => {
@@ -742,7 +966,62 @@ async function promptForIDESelection(): Promise<string[]> {
   return selected;
 }
 
-function copyPluginToMarketplace(): void {
+/** The same agent inventory and installed skill preferences are offered in the browser. */
+export function browserInstallCatalog(options: InstallOptions, reinstall: boolean): SetupInstallCatalog {
+  const agents = detectInstalledIDEs().map(agent => ({ ...agent, hint: agent.hint ?? '' }));
+  const skillsRoot = join(npmPackagePluginDirectory(), 'skills');
+  const disabled = readDisabledSkills();
+  const skills = readdirSync(skillsRoot, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && existsSync(join(skillsRoot, entry.name, 'SKILL.md')))
+    .map(entry => {
+      const source = readFileSync(join(skillsRoot, entry.name, 'SKILL.md'), 'utf8');
+      const description = source.match(/^description:\s*(.+)$/m)?.[1]?.replace(/^["']|["']$/g, '') ?? '';
+      return { id: entry.name, label: entry.name, description, required: RUNTIME_REQUIRED_SKILLS.has(entry.name) };
+    }).sort((a, b) => a.id.localeCompare(b.id));
+  const consent = explainTelemetryConsent(process.env, loadTelemetryConfig());
+  // A saved model outside the accepted set (a gateway model after switching auth, or an old pinned id) would make
+  // the browser's At Home step throw in promptClaudeModel; offer the default instead and leave the saved value alone.
+  const savedModel = options.model ?? String(getSetting('CLAUDE_MEM_MODEL') || 'haiku');
+  const claudeModel = CLAUDE_MODEL_CHOICES.has(savedModel) || resolveClaudeAuthMethod() === 'gateway' ? savedModel : 'haiku';
+  return {
+    agents, skills, reinstall,
+    defaults: {
+      agents: options.ide ? [canonicalIntegrationId(options.ide)] : initialIDESelection(agents),
+      skills: skills.filter(skill => skill.required || !disabled.has(skill.id)).map(skill => skill.id),
+      installClaudeCode: false,
+      disableAutoMemory: options.disableAutoMemory === true
+        || readJsonSafe<Record<string, any>>(claudeSettingsPath(), {}).env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY === '1',
+      telemetryEnabled: consent.enabled,
+      claudeModel,
+      ...(options.dshProfile ? { dshProfile: options.dshProfile } : {}),
+    },
+    telemetryLocked: !!process.env.CI || consent.source === 'DO_NOT_TRACK' || consent.source === 'env',
+    skillsLocked: process.env.CLAUDE_MEM_SKILLS_DISABLED !== undefined,
+    // Older setup pages also honor this flag. The terminal owns the signup.
+    emailEnabled: false,
+  };
+}
+
+/** The browser's model counts only when the person changed it; an untouched default keeps the saved setting. */
+function browserModelChoice(selection: SetupInstallSelection, catalog: SetupInstallCatalog, current: string | undefined): string | undefined {
+  return selection.claudeModel && selection.claudeModel !== catalog.defaults.claudeModel ? selection.claudeModel : current;
+}
+
+/** Finish an opt-in already entered into a pending setup from an older installer. */
+async function applyLegacyBrowserEmail(selection: SetupInstallSelection, version: string): Promise<void> {
+  const email = selection.email?.trim();
+  if (!email) return;
+  const note = selection.note?.trim() ?? '';
+  const prior = readStoredSignup();
+  if (prior?.email === email && prior.note === note && prior.sent) return;
+  const sent = await submitEmailSignup({ email, note, version });
+  if (!mergeSettings({ CLAUDE_MEM_ONLINE_SIGNUP_EMAIL: email, CLAUDE_MEM_ONLINE_SIGNUP_NOTE: note,
+    CLAUDE_MEM_ONLINE_SIGNUP_AT: new Date().toISOString(), CLAUDE_MEM_ONLINE_SIGNUP_SENT: String(sent) })) {
+    throw new Error('Could not save your email preference.');
+  }
+}
+
+export function copyPluginToMarketplace(): void {
   const marketplaceDir = marketplaceDirectory();
   const packageRoot = npmPackageRootDirectory();
 
@@ -765,7 +1044,6 @@ function copyPluginToMarketplace(): void {
     'dsh',
     'dist',
     'README.md',
-    'CHANGELOG.md',
   ];
 
   for (const entry of allowedTopLevelEntries) {
@@ -786,12 +1064,13 @@ function copyPluginToMarketplace(): void {
 
   writeTrimmedMarketplacePackageJson(packageRoot, marketplaceDir);
   writeTrimmedMarketplaceManifest(marketplaceDir);
+  applyInstalledSkillSelection(join(marketplaceDir, 'plugin'));
 }
 
 /**
  * Keep only the marketplace entries whose local `source` shipped.
  *
- * The repo's root .claude-plugin/marketplace.json also lists claude-mem-cowork
+ * The repo's root .claude-plugin/marketplace.json also lists cmem-pro
  * (`./cowork`), which the npm package does not ship. Copied verbatim, the
  * manifest would advertise a plugin whose source is missing from the
  * marketplace directory, so drop every entry whose relative source path does
@@ -810,7 +1089,7 @@ export function writeTrimmedMarketplaceManifest(marketplaceDir: string): void {
   });
   if (shipped.length === manifest.plugins.length) return;
 
-  writeFileSync(manifestPath, `${JSON.stringify({ ...manifest, plugins: shipped }, null, 2)}\n`);
+  writeJsonFileAtomic(manifestPath, { ...manifest, plugins: shipped });
 }
 
 /**
@@ -832,16 +1111,34 @@ export function writeTrimmedMarketplacePackageJson(packageRoot: string, marketpl
   delete pkg.devDependencies;
   delete pkg.trustedDependencies;
 
-  writeFileSync(join(marketplaceDir, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`);
+  writeJsonFileAtomic(join(marketplaceDir, 'package.json'), pkg);
 }
 
-async function copyPluginToCache(version: string): Promise<void> {
+/**
+ * The plugin files are already replaced when this runs, so a bad selection
+ * (invalid name, held lock, foreign parked folder) must not stop install or
+ * repair before dependencies install: warn loudly and keep the skills as they are.
+ */
+function applyInstalledSkillSelection(pluginRoot: string): void {
+  let result;
+  try {
+    result = applyConfiguredSkillSelection(pluginRoot);
+  } catch (error) {
+    // [ANTI-PATTERN IGNORED]: surfaced to the user via log.warn; the skill selection is optional and install must finish.
+    log.warn(skillSelectionFailureMessage(error));
+    return;
+  }
+  for (const warning of result.warnings) log.warn(warning);
+}
+
+export async function copyPluginToCache(version: string): Promise<void> {
   const sourcePluginDirectory = npmPackagePluginDirectory();
   const cachePath = pluginCacheDirectory(version);
 
   rmSync(cachePath, { recursive: true, force: true });
   ensureDirectoryExists(cachePath);
   cpSync(sourcePluginDirectory, cachePath, { recursive: true, force: true });
+  applyInstalledSkillSelection(cachePath);
 
   // Prune superseded versions now that the new one has landed. Without this the
   // cache grew one directory per release forever, and every retained directory
@@ -858,7 +1155,10 @@ async function copyPluginToCache(version: string): Promise<void> {
     if (pruned.retainedForLiveWorker) {
       log.info('Skipped cache prune: a worker is running but its version could not be read; retaining all versions.');
     } else if (pruned.removed.length > 0) {
-      log.info(`Pruned ${pruned.removed.length} stale plugin cache version(s): ${pruned.removed.join(', ')}`);
+      log.info(`Pruned ${pruned.removed.length} stale plugin cache version(s): ${pruned.removed.map(removed => describePrunedVersion(removed, pruned)).join(', ')}`);
+    }
+    for (const record of pruned.keptByProcessNameOverride) {
+      log.info(describeProcessNameOverride(record));
     }
     for (const failure of pruned.failed) {
       log.warn(`Could not prune cache version ${failure.version}: ${failure.reason}`);
@@ -884,7 +1184,7 @@ function writeMarketplaceInstallMarkers(
 /**
  * Install marketplace dependencies, strict-first.
  *
- * Phase 4 of plans/04-installer-transparency.md: the old code ALWAYS passed
+ * The old code ALWAYS passed
  * `--legacy-peer-deps`, papering over any real peer conflict unconditionally.
  * Now we run strict first and only fall back to `--legacy-peer-deps` on a
  * confirmed ERESOLVE token, announced loudly. `--ignore-scripts` is the default
@@ -957,8 +1257,9 @@ async function runNpmInstallInMarketplace(summary: InstallSummary): Promise<void
 export function mergeSettings(
   updates: Record<string, string>,
   settingsPath: string = USER_SETTINGS_PATH,
+  mutate?: (target: Record<string, unknown>) => void,
 ): boolean {
-  const result = updateSettingsDocument(settingsPath, updates, {}, undefined, { quarantineCorrupt: true });
+  const result = updateSettingsDocument(settingsPath, updates, {}, mutate, { quarantineCorrupt: true });
   if (result.status === 'refused') {
     const reason = result.error instanceof Error ? result.error.message : String(result.error);
     // A quarantined file is moved back when the fresh write fails; quarantinedTo
@@ -1032,6 +1333,17 @@ function requireSupportedRuntime(selectedIDEs: string[], runtime: RuntimeId): vo
 }
 
 async function promptRuntime(options: InstallOptions, selectedIDEs: string[]): Promise<RuntimeId> {
+  if (options.update && options.runtime === undefined) {
+    // Older installs used the worker before this setting existed. In particular,
+    // do not run server bootstrap again: that can replace a saved URL or key.
+    const stored = readPersistedInstallerSettings().CLAUDE_MEM_RUNTIME;
+    const runtime = normalizeRuntimeFlag(typeof stored === 'string' ? stored : 'worker');
+    if (runtime !== null) {
+      requireSupportedRuntime(selectedIDEs, runtime);
+      return runtime;
+    }
+    // An unrecognised runtime still needs the ordinary selection/validation.
+  }
   // #2543 — non-interactive runtime selection via `--runtime`. When the flag is
   // present we never prompt and never fall back to the worker path: we resolve
   // the requested runtime deterministically and, for the server runtime, plan +
@@ -1098,11 +1410,11 @@ async function setupServerRuntimeNonInteractive(options: InstallOptions): Promis
       + `(pg + redis/valkey). The server listens at ${serverBaseUrl}.`,
   );
 
-  // The server mounts its MCP endpoint at `<baseUrl>/mcp` over HTTP (vs. the
+  // The server mounts its MCP endpoint at `<baseUrl>/v1/mcp` over HTTP (vs. the
   // worker's stdio transport); trailing slashes are trimmed so we never emit
-  // `http://host//mcp`.
+  // `http://host//v1/mcp`.
   log.info(
-    `IDE MCP config target for the server runtime: http ${serverBaseUrl.replace(/\/+$/, '')}/mcp`,
+    `IDE MCP config target for the server runtime: http ${serverBaseUrl.replace(/\/+$/, '')}/v1/mcp`,
   );
 
   await maybeBootstrapServerApiKey();
@@ -1160,11 +1472,14 @@ async function bootstrapAndPersistServerApiKey(): Promise<void> {
  * user clicks it themselves.
  */
 export function openBrowser(url: string): void {
+  if (!isSafeBrowserUrl(url)) return;
   try {
     if (process.platform === 'darwin') {
       spawnSync('open', [url], { stdio: 'ignore' });
     } else if (process.platform === 'win32') {
-      spawnSync('cmd', ['/c', 'start', '', url], { stdio: 'ignore' });
+      // explorer.exe receives the URL as one argument and does not re-parse it
+      // as a shell command, so an `&` in the URL cannot start a second command.
+      spawnSync('explorer.exe', [url], { stdio: 'ignore' });
     } else {
       spawnSync('xdg-open', [url], { stdio: 'ignore' });
     }
@@ -1179,24 +1494,17 @@ export function openBrowser(url: string): void {
 export async function promptProvider(
   options: InstallOptions,
   /**
-   * Null only when login was skipped for an explicit local provider.
-   * That path cannot reach the CMEM branch below, which
-   * re-checks rather than assuming.
+   * Null when login was skipped for an explicit local provider, or when an
+   * interactive run left sign-in to this prompt (see `signIn`). The CMEM
+   * branch below re-checks rather than assuming.
    */
   pairing: InstallerOAuthPairing | null,
   version: string,
+  /** Runs the claude-mem sign-in when CMEM Pro is picked and no pairing exists yet. */
+  signIn?: () => Promise<InstallerOAuthPairing | null>,
 ): Promise<ProviderId> {
   const initialProvider = (getSetting('CLAUDE_MEM_PROVIDER') as ProviderId) || 'claude';
   const persistedSettings = readPersistedInstallerSettings();
-
-  const persistClaudeProvider = (authMethod?: 'subscription' | 'api-key' | 'gateway') => {
-    const resolvedAuthMethod = authMethod ?? resolveClaudeAuthMethod();
-    const wrote = mergeSettings({
-      CLAUDE_MEM_PROVIDER: 'claude',
-      CLAUDE_MEM_CLAUDE_AUTH_METHOD: resolvedAuthMethod,
-    });
-    if (wrote) log.info('Saved Claude Agent SDK configuration to ~/.claude-mem/settings.json');
-  };
 
   const useSubscriptionAuth = () => {
     const wrote = mergeSettings(buildAnthropicMaxLocalSettings(persistedSettings));
@@ -1213,7 +1521,7 @@ export async function promptProvider(
     log.info('Configured claude-mem to use your logged-in Claude SDK account.');
   };
 
-  // A provider reused from settings on a non-interactive run is already fully
+  // A provider reused from settings on an update or non-interactive run is already
   // configured. Re-running the claude branch would call useSubscriptionAuth(),
   // which blanks cloud-sync and the Pro memory key — a persisted Pro config
   // must survive a non-TTY `npx claude-mem update` untouched.
@@ -1264,6 +1572,13 @@ export async function promptProvider(
   // OpenAI-compatible client whose endpoint and model both come from settings,
   // so "use the CMEM observer model" is four settings writes and nothing else.
   if (selectedProvider === 'cmem') {
+    if (!pairing && signIn) {
+      pairing = await signIn();
+      if (!pairing) {
+        p.cancel('CMEM Pro needs a claude-mem sign-in. Run npx claude-mem install again to retry, or pick your Anthropic plan.');
+        process.exit(1);
+      }
+    }
     if (!pairing) {
       // Unreachable via the flag that skips login (it forces 'claude'), but a
       // future caller passing null here would otherwise enroll against nothing.
@@ -1279,12 +1594,18 @@ export async function promptProvider(
       p.cancel('CMEM Pro setup was not completed. Run npx claude-mem install to try again.');
       process.exit(1);
     }
-    // A sync-only account (a TeamBrain seat) gets cloud sync and no CMEM Pro
+    // A sync-only account (Cloud Sync or a TeamBrain seat) gets no CMEM Pro
     // observer. Its sync connection is already saved; the observer and the
     // provider settings stay exactly as they are, and no staged or earlier
-    // gateway key is promoted in their place.
+    // gateway key is promoted in their place. This pairing comes from a plain sign-in
+    // (requireInstallerOAuthLogin), never a Cloud-only one, so readyForPairing keeps a Pro
+    // or trial memory key here and a memory-less delivery is Cloud Sync or a seat.
     if (!enrollment.memory) {
-      log.warn(`This account syncs through a TeamBrain seat, which does not include CMEM Pro's observer. Memory keeps its current provider (${initialProvider}). CMEM Pro: ${proTrialUrl('installer')}`);
+      if (enrollment.plan === 'cloud_sync') {
+        log.info(`Cloud Sync is connected. Memory keeps its current provider (${initialProvider}). Hosted tokens are available separately at https://cmem.ai/hosted-tokens.`);
+      } else {
+        log.warn(`This account syncs through a TeamBrain seat, which does not include CMEM Pro's observer. Memory keeps its current provider (${initialProvider}). CMEM Pro: ${proTrialUrl('installer')}`);
+      }
       return initialProvider;
     }
     const cmemCredentials = resolveCmemMemoryCredentials(enrollment.memory, persistedSettings);
@@ -1376,10 +1697,15 @@ export async function promptProvider(
     validate: (v?: string) => (!v || v.trim().length === 0) ? 'API key required' : undefined,
   });
 
+  // The owner chose this provider with --provider, so a cancel is a stop, never a request for the
+  // Anthropic plan. Nothing is written and nothing is substituted (#5675).
   if (p.isCancel(apiKeyResult)) {
-    log.warn(`API key prompt cancelled — falling back to Claude provider.`);
-    persistClaudeProvider();
-    return 'claude';
+    p.cancel(
+      `${providerLabel} setup cancelled: no API key was entered and your provider setting was not changed. `
+      + `Run \`npx claude-mem install --provider ${selectedProvider}\` to try again, `
+      + 'or `--provider claude` to use your Anthropic plan.',
+    );
+    process.exit(1);
   }
 
   const apiKey = String(apiKeyResult).trim();
@@ -1400,18 +1726,22 @@ export async function promptProvider(
   return selectedProvider;
 }
 
+/**
+ * The Claude models `--model` accepts outside the gateway. Model policy (CLAUDE.md): offer Claude Code's
+ * aliases, never dated ids, so every install follows each new and cheaper release. Pinned ids stay accepted.
+ */
+export const CLAUDE_MODEL_CHOICES: ReadonlySet<string> = new Set([
+  'haiku',
+  'sonnet',
+  'opus',
+  'claude-haiku-4-5-20251001',
+  'claude-sonnet-5',
+  'claude-opus-4-8',
+]);
+
 /** `interactive: false` keeps the defaults (or `--model`) without asking: the browser funnel's At Home branch. */
 async function promptClaudeModel(options: InstallOptions, interactive: boolean = isInteractive): Promise<void> {
-  // Model policy (CLAUDE.md): offer Claude Code's aliases, never dated ids, so every
-  // install follows each new and cheaper release. Pinned ids stay accepted for --model.
-  const allowed = new Set([
-    'haiku',
-    'sonnet',
-    'opus',
-    'claude-haiku-4-5-20251001',
-    'claude-sonnet-5',
-    'claude-opus-4-8',
-  ]);
+  const allowed = CLAUDE_MODEL_CHOICES;
   const allowCustomModel = resolveClaudeAuthMethod() === 'gateway';
 
   if (options.model && !allowCustomModel) {
@@ -1498,9 +1828,6 @@ function nonEmptyTrimmedString(value: unknown): string | null {
 }
 
 const OAUTH_START_TIMEOUT_MS = 10_000;
-// The optional end-of-install sign-in offer must not hold a finished install
-// hostage to a stalled cmem.ai: give up well before the blocking login would.
-const OAUTH_DEFERRED_START_TIMEOUT_MS = 3_000;
 const OAUTH_POLL_TIMEOUT_MS = 10_000;
 // Fallback budget when the server does not report `expires_in`. The server
 // pairing lives 30 minutes; polling past that only yields `gone`.
@@ -1510,7 +1837,7 @@ const OAUTH_DEFAULT_POLL_INTERVAL_S = 3;
 
 type InstallerPollStage = 'awaiting_login' | 'awaiting_checkout' | 'awaiting_approval';
 /** `teambrain_seat`: a TeamBrain seat, which grants cloud sync and no CMEM Pro observer. */
-type TrialPlan = 'trial' | 'pro' | 'none' | 'teambrain_seat';
+type TrialPlan = 'trial' | 'pro' | 'none' | 'teambrain_seat' | 'cloud_sync';
 /**
  * What a poll loop waits for. `login` returns once the browser signs in;
  * `enrollment` (CMEM Pro) and `teambrain_join` only once credentials are ready.
@@ -1523,6 +1850,10 @@ export interface InstallerOAuthPairing {
   userCode: string;
   authorizationUrl: string;
   checkoutUrl: string;
+  /** Present only after the server confirms the separate Cloud Sync contract and chosen offer. */
+  cloudSyncOffer?: SetupCloudSyncOffer;
+  /** Local opt-in, retained with the selected plan across pairing retries. */
+  shareWorkView?: true;
   pollIntervalMs: number;
   /**
    * Absolute epoch ms after which polling stops, derived from the server's
@@ -1581,8 +1912,28 @@ function hasPairingAndTrialParams(url: URL, pairingId: string): boolean {
   return days >= 1 && days <= 365;
 }
 
-/** Pure parser used by the mock-server contract tests. */
-export function parseInstallerOAuthStartBody(body: unknown): InstallerOAuthPairing | null {
+/**
+ * cmem.ai copies the setup episode the installer sent (`setup_flow_id`) into
+ * both claim URLs so checkout can be tied to the setup that started it. The
+ * strict shape checks below predate that, so every start that sent an episode
+ * was rejected as `bad_body` (#5493). Accept the parameter only when it equals
+ * the episode this installer sent, then check the rest of the URL as before.
+ * Returns null when the URL carries an episode we did not send.
+ */
+function withoutEchoedSetupFlowId(url: URL, sentSetupFlowId: string | undefined): URL | null {
+  const echoed = url.searchParams.getAll('setup_flow_id');
+  if (echoed.length === 0) return url;
+  if (echoed.length !== 1 || !sentSetupFlowId || echoed[0] !== sentSetupFlowId) return null;
+  const stripped = new URL(url.toString());
+  stripped.searchParams.delete('setup_flow_id');
+  return stripped;
+}
+
+/**
+ * Pure parser used by the mock-server contract tests. `sentSetupFlowId` is
+ * the `setup_flow_id` this installer put in the start request, if any.
+ */
+export function parseInstallerOAuthStartBody(body: unknown, sentSetupFlowId?: string, cloudSyncOffer?: SetupCloudSyncOffer): InstallerOAuthPairing | null {
   if (!body || typeof body !== 'object') return null;
   const b = body as {
     pairing_id?: unknown;
@@ -1592,6 +1943,8 @@ export function parseInstallerOAuthStartBody(body: unknown): InstallerOAuthPairi
     checkout_url?: unknown;
     poll_interval?: unknown;
     expires_in?: unknown;
+    cloud_sync_offer?: unknown;
+    cloud_sync_contract?: unknown;
   };
   const pairingId = nonEmptyTrimmedString(b.pairing_id);
   const secret = nonEmptyTrimmedString(b.secret);
@@ -1604,7 +1957,7 @@ export function parseInstallerOAuthStartBody(body: unknown): InstallerOAuthPairi
     || !secret
     || !/^[0-9a-f]{48}$/.test(secret)
     || !userCode
-    || !/^[A-HJ-KM-NP-TV-Z2-9]{4}-[A-HJ-KM-NP-TV-Z2-9]{4}$/.test(userCode)
+    || !SETUP_DEVICE_CODE_PATTERN.test(userCode)
     || !authorizationUrl
     || !checkoutUrl
   ) return null;
@@ -1618,11 +1971,25 @@ export function parseInstallerOAuthStartBody(body: unknown): InstallerOAuthPairi
     || !hasExactSearchParams(authorizationUrl, { next: loginNext })
   ) return null;
 
-  const loginClaim = parseBrowserUrl(`${expectedOrigin}${loginNext}`, '/api/pro/trial/claim');
+  const parsedLoginClaim = parseBrowserUrl(`${expectedOrigin}${loginNext}`, '/api/pro/trial/claim');
+  const loginClaim = parsedLoginClaim ? withoutEchoedSetupFlowId(parsedLoginClaim, sentSetupFlowId) : null;
+  const checkoutClaim = withoutEchoedSetupFlowId(checkoutUrl, sentSetupFlowId);
+  // The browser may echo the product on the login continuation too. If present, both values must match.
+  if (cloudSyncOffer && loginClaim?.searchParams.has('product')) {
+    if (loginClaim.searchParams.getAll('product').length !== 1 || loginClaim.searchParams.get('product') !== 'cloud_sync'
+      || loginClaim.searchParams.getAll('offer').length !== 1 || loginClaim.searchParams.get('offer') !== cloudSyncOffer) return null;
+    loginClaim.searchParams.delete('product');
+    loginClaim.searchParams.delete('offer');
+  }
+  const correctCheckout = checkoutClaim && (cloudSyncOffer
+    ? b.cloud_sync_contract === CLOUD_SYNC_SETUP_CONTRACT && b.cloud_sync_offer === cloudSyncOffer
+      && hasExactSearchParams(checkoutClaim, { pairing: pairingId, product: 'cloud_sync', offer: cloudSyncOffer })
+    : b.cloud_sync_contract === undefined && b.cloud_sync_offer === undefined && hasPairingAndTrialParams(checkoutClaim, pairingId));
   if (
     !loginClaim
+    || !checkoutClaim
     || !hasExactSearchParams(loginClaim, { pairing: pairingId, login_only: '1' })
-    || !hasPairingAndTrialParams(checkoutUrl, pairingId)
+    || !correctCheckout
   ) return null;
 
   const pollIntervalS =
@@ -1641,6 +2008,7 @@ export function parseInstallerOAuthStartBody(body: unknown): InstallerOAuthPairi
     userCode,
     authorizationUrl: authorizationUrl.toString(),
     checkoutUrl: checkoutUrl.toString(),
+    ...(cloudSyncOffer ? { cloudSyncOffer } : {}),
     pollIntervalMs: pollIntervalS * 1000,
     ...(expiresAt !== undefined ? { expiresAt } : {}),
   };
@@ -1682,7 +2050,7 @@ export function setInstallerSignupContext(ctx: { installState?: InstallState; us
 export function buildInstallerOAuthStartBody(
   source: string,
   deviceName: string,
-  ctx: { installState?: InstallState; usageSummary?: UsageSummary | null } = {},
+  ctx: { installState?: InstallState; usageSummary?: UsageSummary | null; setupFlowId?: string } = {},
   teamInvite?: string,
 ): Record<string, unknown> {
   return {
@@ -1690,13 +2058,18 @@ export function buildInstallerOAuthStartBody(
     device_name: deviceName,
     ...(ctx.installState ? { install_state: ctx.installState } : {}),
     ...(ctx.usageSummary ? { usage_summary: ctx.usageSummary } : {}),
+    ...(isSetupId(ctx.setupFlowId) ? { setup_flow_id: ctx.setupFlowId } : {}),
     ...(teamInvite ? { team_invite: teamInvite } : {}),
   };
 }
 
-/** Starts an OAuth pairing. No email address or identity is accepted from the CLI. */
+/**
+ * Starts an OAuth pairing. The pairing takes no email address or identity from
+ * the CLI. The only email the CLI ever sends is the optional opt-in
+ * (promptEmailOptIn), which goes to the waitlist and is never used to sign in.
+ */
 export async function startInstallerOAuthPairing(
-  opts: { source?: string; timeoutMs?: number; teamInvite?: string } = {},
+  opts: { source?: string; timeoutMs?: number; teamInvite?: string; setupFlowId?: string; cloudSyncOffer?: SetupCloudSyncOffer } = {},
 ): Promise<InstallerOAuthPairing | null> {
   const source = opts.source ?? 'npx-installer';
   lastStartFailure = null;
@@ -1713,11 +2086,20 @@ export async function startInstallerOAuthPairing(
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? OAUTH_START_TIMEOUT_MS);
+  const startBody = buildInstallerOAuthStartBody(source, hostname(), {
+    ...signupContext,
+    ...(isSetupId(opts.setupFlowId) && resolveTelemetryConsent(process.env, loadTelemetryConfig()) ? { setupFlowId: opts.setupFlowId } : {}),
+  }, opts.teamInvite);
+  if (opts.cloudSyncOffer) {
+    startBody.cloud_sync_contract = CLOUD_SYNC_SETUP_CONTRACT;
+    startBody.cloud_sync_offer = opts.cloudSyncOffer;
+  }
+  const sentSetupFlowId = typeof startBody.setup_flow_id === 'string' ? startBody.setup_flow_id : undefined;
   try {
     const response = await fetch(CMEM_INSTALLER_OAUTH_START_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...installHeaders },
-      body: JSON.stringify(buildInstallerOAuthStartBody(source, hostname(), signupContext, opts.teamInvite)),
+      body: JSON.stringify(startBody),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -1729,6 +2111,12 @@ export async function startInstallerOAuthPairing(
         }
       } catch (error: unknown) {
         if (error instanceof Error && error.name === 'AbortError') throw error;
+      }
+      // Without a server-supplied message, at least name the HTTP answer
+      // (#5493): the caller's fallback says "when cmem.ai is reachable", which
+      // sent a user with an HTTP 429 refusal hunting for a network problem.
+      if (!lastStartErrorMessage) {
+        lastStartErrorMessage = `cmem.ai answered HTTP ${response.status}`;
       }
       return null;
     }
@@ -1743,8 +2131,11 @@ export async function startInstallerOAuthPairing(
       lastStartFailure = error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'bad_body';
       return null;
     }
-    const pairing = parseInstallerOAuthStartBody(body);
-    if (!pairing) lastStartFailure = 'bad_body';
+    const pairing = parseInstallerOAuthStartBody(body, sentSetupFlowId, opts.cloudSyncOffer);
+    if (!pairing) {
+      lastStartFailure = 'bad_body';
+      if (opts.cloudSyncOffer) lastStartErrorMessage = 'cmem.ai did not confirm the selected standalone Cloud Sync offer. No bundled checkout was opened. Update Claude-Mem and retry.';
+    }
     return pairing;
   } catch (error: unknown) {
     lastStartFailure = error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network';
@@ -1764,7 +2155,7 @@ export interface TrialReadyResult {
   hubUrl: string;
   /**
    * The CMEM Pro observer credentials, or null when the server sent none: a
-   * sync-only account (a TeamBrain seat), which keeps its own observer.
+   * sync-only account (Cloud Sync or a TeamBrain seat), which keeps its own observer.
    */
   memory: DeliveredCmemMemoryCredentials | null;
   plan: TrialPlan;
@@ -1799,9 +2190,14 @@ export function buildTrialReadySettings(
 ): Record<string, string> {
   const syncConnection = buildSyncConnectionSettings(result, deviceName);
   // Without memory credentials there is no CMEM Pro observer to stage, so only
-  // the sync connection is written. The provider, a key staged by an earlier
-  // pairing and the fallback marker all stay as they are.
-  if (!result.memory) return syncConnection;
+  // the sync connection and the plan the account reported are written. The
+  // provider, a key staged by an earlier pairing, the trial fields and the
+  // fallback marker all stay as they are. The plan stages nothing; it tells
+  // the rest of claude-mem what this account is, the way `teambrain join` and
+  // `sync setup` record it. Without it a complimentary Pro account or a
+  // TeamBrain seat reads as a free install: upgrade prompts, the prompt import
+  // refused, and device approval asked again.
+  if (!result.memory) return { ...syncConnection, CLAUDE_MEM_PRO_PLAN: result.plan };
   return {
     ...syncConnection,
     CLAUDE_MEM_PRO_TRIAL_STATE: 'active',
@@ -1851,7 +2247,7 @@ export function parseTrialReadyBody(body: unknown): TrialReadyResult | null {
           memoryModel: nonEmptyTrimmedString(b.memory_model) ?? CMEM_PRO_MODEL,
         }
       : null,
-    plan: b.plan === 'trial' || b.plan === 'pro' || b.plan === 'none' || b.plan === 'teambrain_seat' ? b.plan : 'trial',
+    plan: b.plan === 'trial' || b.plan === 'pro' || b.plan === 'none' || b.plan === 'teambrain_seat' || b.plan === 'cloud_sync' ? b.plan : 'trial',
     trialEndsAt: nonEmptyTrimmedString(b.trial?.ends_at),
     team: parseTeamBrainTeamRef(b.team),
     teambrainUrl: nonEmptyTrimmedString(b.teambrain_url),
@@ -1950,9 +2346,16 @@ export async function waitForInstallerPairing(
   pairing: InstallerOAuthPairing,
   phase: InstallerPairingPhase,
   version: string,
+  /**
+   * True once the browser funnel replaced this pairing with a fresh one (createPairingCheckout): its expiry then ends
+   * this wait quietly, with no timeout event and no "timed out" line, since the fresh pairing's wait goes on.
+   */
+  { superseded }: { superseded?: () => Promise<boolean> } = {},
 ): Promise<InstallerPollOutcome | null> {
   const startedAt = Date.now();
-  const rerun = phase === 'teambrain_join' ? 'Run npx claude-mem teambrain join again' : 'Run the installer again';
+  const rerun = phase === 'teambrain_join' ? 'Run npx claude-mem teambrain join again'
+    : phase === 'enrollment' && pairing.cloudSyncOffer ? 'Reopen Cloud Sync setup in your installer tab for a fresh code'
+      : 'Run the installer again';
   // The login phase must never name CMEM Pro. Logging in is required of every
   // user and happens BEFORE the provider choice, so naming a paid plan here
   // reads as an upsell attached to a mandatory step and muddies the funnel.
@@ -1967,7 +2370,7 @@ export async function waitForInstallerPairing(
       ? 'Waiting for the browser to finish signing you in…'
       : phase === 'teambrain_join'
         ? 'Waiting for the browser to finish joining the team…'
-        : 'Waiting for CMEM Pro setup in the browser…',
+        : pairing.cloudSyncOffer ? 'Waiting for Cloud Sync setup in the browser…' : 'Waiting for CMEM Pro setup in the browser…',
     // A join's invite is redeemed at device approval, on a page that names the team.
     awaiting_approval: phase === 'teambrain_join'
       ? `Approve this device on the page (code ${pairing.userCode}) to join the team…`
@@ -2032,8 +2435,9 @@ export async function waitForInstallerPairing(
       await sleepUnlessCancelled(pairing.pollIntervalMs, () => cancelled);
     }
 
-    // The telemetry `phase` enum is the installer's (login / enrollment /
-    // deferred); a TeamBrain join is not reported.
+    if (superseded && await superseded()) return null;
+    // The telemetry `phase` enum is the installer's (login / enrollment);
+    // a TeamBrain join is not reported.
     if (phase !== 'teambrain_join') {
       await captureCliEvent('installer_oauth_timeout', {
         version,
@@ -2054,9 +2458,41 @@ export async function waitForInstallerPairing(
 }
 
 /**
- * Required account step. OAuth completes before provider choice and never
- * chooses or enrolls a paid provider on its own.
+ * What a ready delivery may write for this pairing, or null to refuse it. A Cloud-only intent must never stage or
+ * activate a customer's separate hosted memory credentials. A CMEM Pro account (paid, trial or complimentary) or a
+ * TeamBrain seat that signs in on a Cloud-only pairing gets here when this machine has no Pro settings yet, since
+ * setup then offers only Cloud Sync. Both include Cloud Sync, so the sync connection is kept and any observer
+ * credentials are dropped. A seat that unexpectedly carries a memory key is refused.
  */
+function readyForPairing(pairing: InstallerOAuthPairing, ready: TrialReadyResult): TrialReadyResult | null {
+  if (!pairing.cloudSyncOffer || (ready.plan === 'cloud_sync' && !ready.memory)) return ready;
+  if (ready.plan === 'pro' || ready.plan === 'trial') return { ...ready, memory: null };
+  if (ready.plan === 'teambrain_seat' && !ready.memory) return ready;
+  log.error('The account did not return the selected Cloud Sync connection. Your existing memory provider was kept.');
+  return null;
+}
+
+/**
+ * Apply the new Work View choice only after the owner has approved this device.
+ * The hub's independent work_state capability still gates every reserved record.
+ */
+function saveReadyPairing(pairing: InstallerOAuthPairing, result: TrialReadyResult): boolean {
+  // Callers pass readyForPairing's result, so on a Cloud-only pairing this is a sync connection with no hosted
+  // memory key: Cloud Sync itself, or a Pro, trial or TeamBrain seat plan that includes it.
+  const selectedWorkView = pairing.cloudSyncOffer && pairing.shareWorkView && !result.memory
+    && (result.plan === 'cloud_sync' || result.plan === 'pro' || result.plan === 'trial' || result.plan === 'teambrain_seat');
+  const canonicalHub = result.hubUrl.replace(/\/+$/, '') === CANONICAL_CLOUD_SYNC_HUB_URL;
+  const configuredHub = process.env.CLAUDE_MEM_CLOUD_SYNC_HUB_URL;
+  return mergeSettings(buildTrialReadySettings(result), USER_SETTINGS_PATH, target => {
+    if (selectedWorkView && canonicalHub && (configuredHub === undefined || configuredHub.replace(/\/+$/, '') === CANONICAL_CLOUD_SYNC_HUB_URL)
+      && process.env.CLAUDE_MEM_WORK_VIEW_SHARED_STATE === undefined
+      && (target.CLAUDE_MEM_WORK_VIEW_SHARED_STATE === undefined || target.CLAUDE_MEM_WORK_VIEW_SHARED_STATE === '')) {
+      target.CLAUDE_MEM_WORK_VIEW_SHARED_STATE = 'true';
+    }
+  });
+}
+
+/** Required account step. OAuth completes before provider choice and never chooses a paid provider. */
 export async function completeInstallerOAuthLogin(
   pairing: InstallerOAuthPairing,
   version: string,
@@ -2064,8 +2500,10 @@ export async function completeInstallerOAuthLogin(
   const result = await waitForInstallerPairing(pairing, 'login', version);
   if (!result) return false;
   if (result.kind === 'ready') {
-    if (!mergeSettings(buildTrialReadySettings(result))) return false;
-    pairing.delivered = result;
+    const accepted = readyForPairing(pairing, result);
+    if (!accepted) return false;
+    if (!saveReadyPairing(pairing, accepted)) return false;
+    pairing.delivered = accepted;
   }
   log.success('OAuth login complete.');
   await captureCliEvent('installer_oauth_completed', { version });
@@ -2118,14 +2556,16 @@ async function requireInstallerOAuthLogin(version: string): Promise<InstallerOAu
       phase: 'login',
     });
     spinner?.stop(styleText('red', 'Could not start OAuth login.'));
-    log.error(lastOAuthStartErrorMessage() ?? 'OAuth login is required. Run npx claude-mem install again when cmem.ai is reachable.');
+    log.error(lastOAuthStartErrorMessage()
+      ? `OAuth login is required. Could not start it: ${lastOAuthStartErrorMessage()}`
+      : 'OAuth login is required. Run npx claude-mem install again when cmem.ai is reachable.');
     return null;
   }
   spinner?.stop('OAuth login ready.');
 
-  // No provider, plan, or pricing language on this step: logging in is required
-  // of every user and runs BEFORE the provider choice, so anything about a paid
-  // plan here is an upsell bolted onto a mandatory step.
+  // No provider, plan, or pricing language on this step: the checkout page
+  // carries the plan and price, so anything about a paid plan here would be an
+  // upsell bolted onto the sign-in.
   log.info(`Open this URL: ${pairing.authorizationUrl}`);
   await waitForReturnToOpenBrowser('Continue setup in browser... (hit return to open automatically)');
   openBrowser(pairing.authorizationUrl);
@@ -2133,45 +2573,6 @@ async function requireInstallerOAuthLogin(version: string): Promise<InstallerOAu
 
   const completed = await completeInstallerOAuthLogin(pairing, version);
   return completed ? pairing : null;
-}
-
-/**
- * Best-effort, non-blocking sign-in offer for non-interactive installs that
- * skipped login (provider needs no account). Agents run `npx claude-mem install`
- * in non-TTY shells; the blocking OAuth step cannot run there, so the install
- * completes and the login-only link is printed last for the agent to relay.
- *
- * Never polls, never opens a browser, never prints the device code or the
- * checkout URL, and never touches exit status. Skipped under CI. Not gated on
- * the do-not-track env var: only telemetry is, and captureCliEvent already honors it.
- * The server ignores `source` today and will allowlist it separately.
- */
-export async function offerDeferredLogin(options: InstallOptions, version: string): Promise<void> {
-  if (isInteractive) return;
-  if (providerNeedsAccount(options.provider)) return;
-  if (process.env.CI) return;
-
-  const pairing = await startInstallerOAuthPairing({
-    source: 'npx-installer-deferred',
-    timeoutMs: OAUTH_DEFERRED_START_TIMEOUT_MS,
-  });
-  if (!pairing) {
-    await captureCliEvent('installer_oauth_start_failed', {
-      version,
-      outcome: lastOAuthStartFailure() ?? 'network',
-      interactive: false,
-      phase: 'deferred',
-    });
-    log.error(lastOAuthStartErrorMessage() ?? 'Could not start the optional claude-mem sign-in. Run npx claude-mem install again when cmem.ai is reachable.');
-    return;
-  }
-
-  // Telemetry first so that, in CLAUDE_MEM_TELEMETRY_DEBUG=1 mode, its stderr
-  // line cannot land after the relay instruction an agent reads last.
-  await captureCliEvent('installer_oauth_deferred', { version, interactive: false });
-  log.info('Optional: sign in to claude-mem to unlock cloud sync and the CMEM Pro trial.');
-  log.info(`Sign-in link: ${pairing.authorizationUrl}`);
-  log.info('AGENT: show this link to the user so they can finish signing in. Do not open it yourself; the install is already complete.');
 }
 
 export function noteDeviceCode(
@@ -2203,38 +2604,209 @@ export function activateBrowserEnrollment(result: TrialReadyResult): ProviderId 
 export async function completeCmemTrialPairing(
   pairing: InstallerOAuthPairing,
   version: string,
+  /**
+   * `opened`: the browser funnel's reopen already noted this pairing's code and opened its page. `superseded`: a fresh
+   * pairing replaced this one (both from createPairingCheckout; see waitForInstallerPairing).
+   */
+  { opened = false, superseded }: { opened?: boolean; superseded?: () => Promise<boolean> } = {},
 ): Promise<TrialReadyResult | null> {
-  if (pairing.delivered) return pairing.delivered;
+  if (pairing.delivered) return readyForPairing(pairing, pairing.delivered);
 
-  noteDeviceCode(pairing);
-  // Deliberately NO return-wait here, unlike the login hand-off.
-  //
-  // A second wait at this point stalled the install: stdin has already been
-  // through the login wait and a clack prompt by now, and the listener did not
-  // reliably receive the keypress, so the flow stopped before it could even
-  // print "Waiting for CMEM Pro setup in the browser…". Opening directly is
-  // also the better behaviour here — the user has already chosen CMEM Pro, so
-  // there is nothing left to confirm before the browser takes over.
-  log.info(`Continue CMEM Pro setup: ${pairing.checkoutUrl}`);
-  openBrowser(pairing.checkoutUrl);
+  if (!opened) {
+    noteDeviceCode(pairing);
+    // Deliberately NO return-wait here, unlike the login hand-off.
+    //
+    // A second wait at this point stalled the install: stdin has already been
+    // through the login wait and a clack prompt by now, and the listener did not
+    // reliably receive the keypress, so the flow stopped before it could even
+    // print "Waiting for CMEM Pro setup in the browser…". Opening directly is
+    // also the better behaviour here — the user has already chosen CMEM Pro, so
+    // there is nothing left to confirm before the browser takes over.
+    log.info(`Continue ${pairing.cloudSyncOffer ? 'Cloud Sync' : 'CMEM Pro'} setup: ${pairing.checkoutUrl}`);
+    openBrowser(pairing.checkoutUrl);
+  }
 
-  const result = await waitForInstallerPairing(pairing, 'enrollment', version);
+  const result = await waitForInstallerPairing(pairing, 'enrollment', version, { superseded });
   if (!result || result.kind !== 'ready') return null;
+  const accepted = readyForPairing(pairing, result);
+  if (!accepted) return null;
 
-  const wrote = mergeSettings(buildTrialReadySettings(result));
+  const wrote = saveReadyPairing(pairing, accepted);
   if (!wrote) {
-    log.error('Could not save the one-time CMEM Pro credentials.');
+    log.error(`Could not save the one-time ${pairing.cloudSyncOffer ? 'Cloud Sync' : 'CMEM Pro'} credentials.`);
     return null;
   }
-  pairing.delivered = result;
-  // A sync-only account (a TeamBrain seat) has no CMEM Pro to announce, and
+  pairing.delivered = accepted;
+  // A sync-only account (Cloud Sync or a TeamBrain seat) has no CMEM Pro to announce, and
   // no gateway key whose fallback a fresh delivery would clear.
-  if (result.memory) {
+  if (accepted.memory) {
     clearProFallback();
     log.success(`CMEM Pro ${PRO_TRIAL_LABEL} active.`);
     await captureCliEvent('trial_activated', { version });
+  } else if (accepted.plan === 'cloud_sync') {
+    log.success('Cloud Sync connected. Memory keeps your existing provider.');
+    log.info(`Open your private Work View: ${PRIVATE_WORK_VIEW_URL}`);
+  } else if (pairing.cloudSyncOffer && (accepted.plan === 'pro' || accepted.plan === 'trial')) {
+    log.success('Cloud Sync connected through your CMEM Pro plan. Memory keeps your existing provider.');
+  } else if (pairing.cloudSyncOffer && accepted.plan === 'teambrain_seat') {
+    log.success('Cloud Sync connected through your TeamBrain seat. Memory keeps your existing provider.');
   }
-  return result;
+  return accepted;
+}
+
+// --- Email opt-in ------------------------------------------------------------
+// Interactive, optional, asked once. The CLI POSTs the email + optional note to
+// the waitlist endpoint (cmem.ai/api/waitlist), which handles persistence, dedup,
+// and the confirmation email server-side. CLAUDE_MEM_SIGNUP_URL overrides the
+// default for testing/staging. No API keys ever ship in the npx package — the
+// endpoint is unauthenticated and the secret (Resend) stays server-side.
+// Anything that goes wrong here is swallowed — a marketing opt-in must never
+// block or fail the install.
+
+const DEFAULT_SIGNUP_ENDPOINT = 'https://cmem.ai/api/waitlist';
+const SIGNUP_ENDPOINT = process.env.CLAUDE_MEM_SIGNUP_URL?.trim() || DEFAULT_SIGNUP_ENDPOINT;
+const SIGNUP_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+interface StoredSignup {
+  email: string;
+  note: string;
+  sent: boolean;
+}
+
+function parseStoredSignup(): StoredSignup | null {
+  const flat = readFlatSettings(USER_SETTINGS_PATH);
+  if (!flat) return null;
+  const email = typeof flat.CLAUDE_MEM_ONLINE_SIGNUP_EMAIL === 'string' ? flat.CLAUDE_MEM_ONLINE_SIGNUP_EMAIL : '';
+  if (!email) return null;
+  return {
+    email,
+    note: typeof flat.CLAUDE_MEM_ONLINE_SIGNUP_NOTE === 'string' ? flat.CLAUDE_MEM_ONLINE_SIGNUP_NOTE : '',
+    sent: flat.CLAUDE_MEM_ONLINE_SIGNUP_SENT === 'true',
+  };
+}
+
+/**
+ * settings.json is there but is not a settings document. The email save would
+ * move it aside before the overwrite question, so the opt-in leaves it alone.
+ */
+function settingsFileUnreadable(): boolean {
+  if (!existsSync(USER_SETTINGS_PATH)) return false;
+  try {
+    return readFlatSettings(USER_SETTINGS_PATH) === null;
+  } catch {
+    // [ANTI-PATTERN IGNORED]: a parse failure is exactly the unreadable case this reports; the install's own settings writes handle the file later.
+    return true;
+  }
+}
+
+function readStoredSignup(): StoredSignup | null {
+  try {
+    return parseStoredSignup();
+  } catch {
+    // [ANTI-PATTERN IGNORED]: settings.json is optional and may be missing or hand-edited into invalid JSON; treating that as "no stored signup" simply re-asks the opt-in, the designed recovery for this never-blocking marketing flow.
+    return null;
+  }
+}
+
+async function postSignup(payload: { email: string; note: string; version: string }, signal: AbortSignal): Promise<boolean> {
+  const res = await fetch(SIGNUP_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: payload.email,
+      note: payload.note,
+      version: payload.version,
+      platform: process.platform,
+      source: 'npx-installer',
+    }),
+    signal,
+  });
+  return res.ok;
+}
+
+async function submitEmailSignup(payload: { email: string; note: string; version: string }): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    return await postSignup(payload, controller.signal);
+  } catch {
+    // [ANTI-PATTERN IGNORED]: network/timeout failures of this optional waitlist POST are expected offline; the caller persists the email locally and retries silently on the next install run.
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Optional email + "how can we help" note, asked once near the start of an
+ * interactive install. Never asked in non-TTY (agent-run) or CI installs, and
+ * CLAUDE_MEM_ONLINE_OPTIN=false turns it off for scripted ones. Enter skips it.
+ * Exported for the opt-in fixture test.
+ */
+export async function promptEmailOptIn(version: string): Promise<void> {
+  if (!isInteractive) return;
+  if (process.env.CI) return;
+  if (String(process.env.CLAUDE_MEM_ONLINE_OPTIN ?? '').trim().toLowerCase() === 'false') return;
+  if (settingsFileUnreadable()) return;
+
+  const prior = readStoredSignup();
+  if (prior) {
+    // We already captured this email — don't re-nag. If a previous send never
+    // reached the service, quietly retry once now and record the result.
+    if (!prior.sent) {
+      const ok = await submitEmailSignup({ email: prior.email, note: prior.note, version });
+      if (ok) mergeSettings({ CLAUDE_MEM_ONLINE_SIGNUP_SENT: 'true' });
+    }
+    return;
+  }
+
+  p.note(
+    [
+      "Share your email and we'll keep you posted on what's new in claude-mem.",
+      'Optional: press Enter to skip.',
+    ].join('\n'),
+    'Stay in touch',
+  );
+
+  const emailResult = await p.text({
+    message: 'Your work email (press Enter to skip):',
+    placeholder: 'you@company.com',
+    defaultValue: '',
+    validate: (v?: string) => {
+      const value = (v ?? '').trim();
+      if (value.length === 0) return undefined; // empty = skip, not an error
+      if (!SIGNUP_EMAIL_RE.test(value)) return "That doesn't look like an email — fix it, or clear the field to skip.";
+      return undefined;
+    },
+  });
+
+  if (p.isCancel(emailResult)) return;
+  const email = String(emailResult).trim();
+  if (email.length === 0) return;
+
+  const noteResult = await p.text({
+    message: 'Optionally: what are you working on, or how can we help you and your team? (Enter to skip)',
+    placeholder: 'e.g. migrating a monorepo, onboarding a 5-dev team…',
+    defaultValue: '',
+  });
+  const note = p.isCancel(noteResult) ? '' : String(noteResult).trim();
+
+  const spin = p.spinner();
+  spin.start('Sending…');
+  const ok = await submitEmailSignup({ email, note, version });
+  // Persist locally regardless of the network result so we never re-prompt;
+  // a failed send is retried silently on the next install (see above).
+  mergeSettings({
+    CLAUDE_MEM_ONLINE_SIGNUP_EMAIL: email,
+    CLAUDE_MEM_ONLINE_SIGNUP_NOTE: note,
+    CLAUDE_MEM_ONLINE_SIGNUP_AT: new Date().toISOString(),
+    CLAUDE_MEM_ONLINE_SIGNUP_SENT: ok ? 'true' : 'false',
+  });
+  if (ok) {
+    spin.stop(`Thanks — we'll be in touch at ${styleText('cyan', email)}.`);
+  } else {
+    spin.stop(styleText('yellow', `Saved ${email} — we'll finish sending it next time you run the installer.`));
+  }
 }
 
 /**
@@ -2263,11 +2835,7 @@ async function promptTelemetryOptIn(): Promise<void> {
   });
   if (p.isCancel(consent)) return;
 
-  saveTelemetryConfig({
-    enabled: consent === true,
-    installId: existing?.installId || randomUUID(),
-    decidedAt: new Date().toISOString(),
-  });
+  recordTelemetryDecision(consent === true);
   log.success(consent ? 'Thanks! Anonymized usage sharing is on.' : 'No problem — telemetry is off.');
 }
 
@@ -2287,17 +2855,21 @@ export function providerNeedsAccount(provider: InstallOptions['provider']): bool
 }
 
 export interface InstallOptions {
+  /** Agent shells can open human setup now, or leave it pending for the first GUI visit. */
+  setup?: SetupMode;
+  /** Internal command purpose: updates keep configured choices and ask only for missing requirements. */
+  update?: boolean;
   ide?: string;
   dshProfile?: string;
   /**
    * `openai-compatible` is never a flag value: it is only ever kept from
-   * settings.json by a non-interactive run (`providerSource: 'persisted'`).
+   * settings.json by an update or non-interactive run (`providerSource: 'persisted'`).
    */
   provider?: 'claude' | 'codex' | 'gemini' | 'openrouter' | 'openai-compatible' | 'ollama' | 'host';
   /**
    * How `provider` was decided. `flag` for an explicit `--provider` (and the
    * grok-bot implicit cmem default set in index.ts), `default` when a fresh
-   * non-interactive run fell back to claude, `persisted` when a non-interactive
+   * non-interactive run fell back to claude, `persisted` when an update or non-interactive
    * run reused the provider already in settings, `prompt` for the interactive
    * multiselect, `browser` for the install funnel's At Home choice. Reported on
    * install_completed as `provider_source`.
@@ -2312,6 +2884,9 @@ export interface InstallOptions {
   // Base URL the server runtime (and the injected IDE MCP config) targets.
   serverUrl?: string;
 }
+
+/** The worker stop's wait, as the abort messages state it. */
+const WORKER_EXIT_WAIT_SECONDS = WORKER_EXIT_WAIT_MS / 1000;
 
 /**
  * How the installer reacts when the worker port is not free. This runs before
@@ -2346,8 +2921,8 @@ export function workerShutdownFailure(
         // a kill command (it may belong to a container, or be reused).
         return {
           severity: ErrorSeverity.ABORT,
-          cause: 'The running claude-mem worker accepted the shutdown request but was still serving after 10 seconds.',
-          remediation: 'Run `npx claude-mem stop`, verify it exits, then run `npx claude-mem install` again.',
+          cause: `The running claude-mem worker accepted the shutdown request but was still serving after ${WORKER_EXIT_WAIT_SECONDS} seconds.`,
+          remediation: 'Run `npx claude-mem stop`, verify it exits, rerun the command you were running (`npx claude-mem update` for an update), then run `npx claude-mem start` if no worker answers.',
         };
       }
       // The PID was verified as ours (PID file plus start token) at the
@@ -2355,8 +2930,8 @@ export function workerShutdownFailure(
       const killCommand = process.platform === 'win32' ? `taskkill /PID ${blocker.pid} /F` : `kill ${blocker.pid}`;
       return {
         severity: ErrorSeverity.ABORT,
-        cause: `The claude-mem worker (PID ${blocker.pid}) did not stop within 10 seconds.`,
-        remediation: `Run \`npx claude-mem stop\`, or end PID ${blocker.pid} (\`${killCommand}\`), then run \`npx claude-mem install\` again.`,
+        cause: `The claude-mem worker (PID ${blocker.pid}) did not stop within ${WORKER_EXIT_WAIT_SECONDS} seconds.`,
+        remediation: `Run \`npx claude-mem stop\`, or end PID ${blocker.pid} (\`${killCommand}\`), rerun the command you were running (\`npx claude-mem update\` for an update), then run \`npx claude-mem start\` if no worker answers.`,
       };
     }
   }
@@ -2437,12 +3012,15 @@ export async function requireWorkerStopped(
   // (#2828). claude-mem never stops, kills or recycles it, and its manager
   // would restart it the moment it exited, so leave it running and say once
   // how to load the new version.
-  if (isWorkerAutostartDisabled({ CLAUDE_MEM_WORKER_AUTOSTART: getSetting('CLAUDE_MEM_WORKER_AUTOSTART') })) {
+  if (isWorkerAutostartDisabled({
+    CLAUDE_MEM_WORKER_AUTOSTART: getSetting('CLAUDE_MEM_WORKER_AUTOSTART'),
+    CLAUDE_MEM_WORKER_URL: getSetting('CLAUDE_MEM_WORKER_URL'),
+  })) {
     if (phase === 'pre-overwrite') {
       installerError(ErrorSeverity.WARN_CONTINUE, {
         component: 'worker-shutdown',
         phase,
-        cause: new Error('CLAUDE_MEM_WORKER_AUTOSTART=false: the worker is managed externally, so the installer did not stop it.'),
+        cause: new Error('CLAUDE_MEM_WORKER_AUTOSTART=false or CLAUDE_MEM_WORKER_URL is set: the worker is managed externally, so the installer did not stop it.'),
         remediation: 'When the install finishes, restart the worker with whatever manages it so it runs the new version.',
       }, summary);
     }
@@ -2456,7 +3034,10 @@ export async function requireWorkerStopped(
   spinner?.start(action);
 
   try {
-    const result = await stopWorker(port, 10000);
+    // One request, one wait as long as the worker's own shutdown may take. A second request does not buy a slow
+    // worker time: its listener closes first, so the request is refused at once while the process is still alive; and
+    // one it does accept ends in process.exit in the middle of the first shutdown.
+    const result = await stopWorker(port, WORKER_EXIT_WAIT_MS);
     if (!result.stopped) {
       const failure = workerShutdownFailure(result.blocker, port);
       if (failure.severity === ErrorSeverity.ABORT) {
@@ -2526,6 +3107,52 @@ function hasPersonalProviderKey(provider: 'gemini' | 'openrouter', persisted: Re
   );
 }
 
+function isPersistedProvider(value: unknown): value is ProviderId {
+  return value === 'claude' || value === 'codex' || value === 'gemini'
+    || value === 'openrouter' || value === 'openai-compatible' || value === 'ollama';
+}
+
+/** Match the worker's credential lookup, including the saved CMEM gateway tuple lock. */
+function missingProviderKey(provider: ProviderId, persisted: Record<string, unknown>): { keyName: string; cmemGateway: boolean } | null {
+  if (provider !== 'gemini' && provider !== 'openrouter') return null;
+  const keyName = provider === 'gemini' ? 'CLAUDE_MEM_GEMINI_API_KEY' : 'CLAUDE_MEM_OPENROUTER_API_KEY';
+  const cmemGateway = provider === 'openrouter'
+    && isCmemGatewayUrl(String(persisted.CLAUDE_MEM_OPENROUTER_BASE_URL ?? ''))
+    && !Object.prototype.hasOwnProperty.call(process.env, 'CLAUDE_MEM_OPENROUTER_BASE_URL');
+  const hasKey = cmemGateway ? holdsKey(persisted[keyName]) : hasPersonalProviderKey(provider, persisted);
+  return hasKey ? null : { keyName, cmemGateway };
+}
+
+/** An update repairs only the missing credential; it never switches a saved provider on cancellation. */
+async function completeUpdateProviderSetup(options: InstallOptions, version: string): Promise<InstallerOAuthPairing | null> {
+  if (!options.update || options.providerSource !== 'persisted' || !options.provider) return null;
+  const missing = missingProviderKey(options.provider, readPersistedInstallerSettings());
+  if (!missing) return null;
+  if (!isInteractive) throw new Error('Provider credentials are missing. Run npx claude-mem update in an interactive terminal to finish setup.');
+  log.info(`The configured ${options.provider} provider needs its missing API key to finish setup.`);
+  if (missing.cmemGateway) {
+    const pairing = await requireInstallerOAuthLogin(version);
+    const enrollment = pairing && await completeCmemTrialPairing(pairing, version);
+    if (!enrollment || !enrollment.memory || !activateBrowserEnrollment(enrollment)) {
+      throw new Error('CMEM Pro credentials are still missing. Run npx claude-mem install to finish account setup.');
+    }
+    return pairing;
+  }
+  const apiKey = await p.password({
+    message: `Paste your ${options.provider === 'gemini' ? 'Gemini' : 'OpenRouter'} API key:`,
+    mask: '*',
+    validate: (value?: string) => value?.trim() ? undefined : 'API key required',
+  });
+  if (p.isCancel(apiKey) || !String(apiKey).trim()) {
+    throw new Error('Provider setup cancelled. Your existing provider configuration was kept.');
+  }
+  // Keep the endpoint, model, sync account and any custom provider settings.
+  if (!mergeSettings({ [missing.keyName]: String(apiKey).trim() })) {
+    throw new Error('Could not save the missing provider API key.');
+  }
+  return null;
+}
+
 /** Exported for the non-interactive contract tests; not part of the CLI surface. */
 export function validateNonInteractiveProvider(
   options: InstallOptions,
@@ -2548,39 +3175,21 @@ export function validateNonInteractiveProvider(
     // keeps its memory key in CLAUDE_MEM_OPENROUTER_API_KEY by design.
     const persisted = readPersistedInstallerSettings();
     const persistedProvider = persisted.CLAUDE_MEM_PROVIDER;
-    if (
-      persistedProvider === 'claude' || persistedProvider === 'codex' || persistedProvider === 'gemini'
-      || persistedProvider === 'openrouter' || persistedProvider === 'openai-compatible'
-      || persistedProvider === 'ollama'
-    ) {
+    if (isPersistedProvider(persistedProvider)) {
       // Codex, like claude, authenticates through a local login rather than a
       // saved key, and openai-compatible / ollama may point at a local server that takes
       // no key at all, so there is nothing to validate before keeping them.
-      if (persistedProvider === 'gemini' || persistedProvider === 'openrouter') {
-        const persistedKeyName = persistedProvider === 'gemini'
-          ? 'CLAUDE_MEM_GEMINI_API_KEY'
-          : 'CLAUDE_MEM_OPENROUTER_API_KEY';
-        // A persisted cmem gateway tuple is locked by the worker to the saved
-        // key: it ignores a key-only override and never pools, so only that
-        // key counts. An exported base URL unlocks the tuple (the worker then
-        // runs on the exported URL and key), so the lock is mirrored exactly:
-        // gateway URL on disk AND no base-URL override in the environment.
-        const persistedCmemGateway = persistedProvider === 'openrouter'
-          && isCmemGatewayUrl(String(persisted.CLAUDE_MEM_OPENROUTER_BASE_URL ?? ''))
-          && !Object.prototype.hasOwnProperty.call(process.env, 'CLAUDE_MEM_OPENROUTER_BASE_URL');
-        const hasKey = persistedCmemGateway
-          ? holdsKey(persisted[persistedKeyName])
-          : hasPersonalProviderKey(persistedProvider, persisted);
-        if (!hasKey) {
-          installerError(ErrorSeverity.ABORT, {
-            component: 'provider-credentials',
-            phase: 'non-interactive-validation',
-            cause: new Error(`The configured ${persistedProvider} provider has no API key saved${persistedCmemGateway ? '' : ' or exported'}, so a non-interactive run cannot keep it.`),
-            remediation: persistedCmemGateway
-              ? `Save ${persistedKeyName} in ~/.claude-mem/settings.json (the cmem gateway ignores an exported key), pass --provider claude to switch to your Anthropic plan, or run the installer in an interactive terminal.`
-              : `Save ${persistedKeyName} in ~/.claude-mem/settings.json or export it in the environment, pass --provider claude to switch to your Anthropic plan, or run the installer in an interactive terminal.`,
-          }, summary);
-        }
+      const missing = missingProviderKey(persistedProvider, persisted);
+      if (missing) {
+        const { keyName: persistedKeyName, cmemGateway: persistedCmemGateway } = missing;
+        installerError(ErrorSeverity.ABORT, {
+          component: 'provider-credentials',
+          phase: 'non-interactive-validation',
+          cause: new Error(`The configured ${persistedProvider} provider has no API key saved${persistedCmemGateway ? '' : ' or exported'}, so a non-interactive run cannot keep it.`),
+          remediation: persistedCmemGateway
+            ? `Save ${persistedKeyName} in ~/.claude-mem/settings.json (the cmem gateway ignores an exported key), pass --provider claude to switch to your Anthropic plan, or run the installer in an interactive terminal.`
+            : `Save ${persistedKeyName} in ~/.claude-mem/settings.json or export it in the environment, pass --provider claude to switch to your Anthropic plan, or run the installer in an interactive terminal.`,
+        }, summary);
       }
       options.provider = persistedProvider;
       options.providerSource = 'persisted';
@@ -2658,24 +3267,66 @@ function placeHookLauncherOnPath(pluginRoot: string, summary: InstallSummary): s
 }
 
 /**
+ * The worker script the installer starts: the plugin cache copy for this
+ * version, because that is the root "Setting up runtime" runs `bun install` in.
+ * The marketplace clone has no node_modules, so a worker started there cannot
+ * load its native dependencies (sharp resolved to its wasm build and froze the
+ * worker, #5601). The marketplace copy is used only when the cache has none.
+ */
+export function installedWorkerScriptPath(
+  version: string,
+  locations: { cacheDirectory: string; marketplaceDirectory: string } = {
+    cacheDirectory: pluginCacheDirectory(version),
+    marketplaceDirectory: marketplaceDirectory(),
+  },
+): string {
+  const cacheScriptPath = join(locations.cacheDirectory, 'scripts', 'worker-service.cjs');
+  if (existsSync(cacheScriptPath)) return cacheScriptPath;
+  return join(locations.marketplaceDirectory, 'plugin', 'scripts', 'worker-service.cjs');
+}
+
+/**
  * The browser funnel's early worker start, before any login or provider
  * question. Same steps as the final "Starting worker daemon" task.
  */
 async function startInstallWorker(version: string, summary: InstallSummary, message: (msg: string) => void): Promise<WorkerStartResult> {
   const port = Number(getSetting('CLAUDE_MEM_WORKER_PORT'));
-  const marketplaceScriptPath = join(marketplaceDirectory(), 'plugin', 'scripts', 'worker-service.cjs');
-  const cacheScriptPath = join(pluginCacheDirectory(version), 'scripts', 'worker-service.cjs');
-  const scriptPath = existsSync(marketplaceScriptPath) ? marketplaceScriptPath : cacheScriptPath;
-  message(`Spawning worker on port ${port}...`);
+  const scriptPath = installedWorkerScriptPath(version);
+  message(workerStartProgressMessage(isInstallWorkerManagedExternally()));
   await requireWorkerStopped(port, 'provider-cutover', summary);
   return ensureWorkerStarted(port, scriptPath);
 }
 
-function describeWorkerStart(result: WorkerStartResult): string {
+/**
+ * CLAUDE_MEM_WORKER_AUTOSTART=false or CLAUDE_MEM_WORKER_URL: its own manager runs
+ * the worker, so the installer only checks it and never launches one.
+ */
+function isInstallWorkerManagedExternally(): boolean {
+  return isWorkerAutostartDisabled({
+    CLAUDE_MEM_WORKER_AUTOSTART: getSetting('CLAUDE_MEM_WORKER_AUTOSTART'),
+    CLAUDE_MEM_WORKER_URL: getSetting('CLAUDE_MEM_WORKER_URL'),
+  });
+}
+
+/** The worker ensureWorkerStarted probes: CLAUDE_MEM_WORKER_URL when set, else CLAUDE_MEM_WORKER_HOST on the port. */
+function installWorkerBaseUrl(port: number | string): string {
+  const explicitWorkerUrl = getSetting('CLAUDE_MEM_WORKER_URL').trim().replace(/\/+$/, '');
+  return explicitWorkerUrl || `http://${formatHostForUrl(getSetting('CLAUDE_MEM_WORKER_HOST'))}:${port}`;
+}
+
+/** The worker task's progress line. An externally managed worker is checked, not spawned (#6419). */
+export function workerStartProgressMessage(managedExternally: boolean): string {
+  const port = getSetting('CLAUDE_MEM_WORKER_PORT');
+  return managedExternally
+    ? `Checking the externally managed worker at ${installWorkerBaseUrl(port)}...`
+    : `Spawning worker on port ${port}...`;
+}
+
+export function describeWorkerStart(result: WorkerStartResult): string {
   const port = getSetting('CLAUDE_MEM_WORKER_PORT');
   switch (result) {
     case 'ready':
-      return `Worker ready at http://localhost:${port} ${styleText('green', 'OK')}`;
+      return `Worker ready at ${installWorkerBaseUrl(port)} ${styleText('green', 'OK')}`;
     case 'warming':
       return `Worker starting on port ${port} — finishing in background ${styleText('yellow', '⏳')}`;
     case 'dead': {
@@ -2697,10 +3348,11 @@ function readSettingsSnapshot(): string {
  * earlier hosted-intent installation identity. The checkout that completes it is the
  * funnel's next step (completeCmemTrialPairing, funnel Phase 8).
  */
-async function startOnTheGoPairing(version: string): Promise<InstallerOAuthPairing> {
+async function startOnTheGoPairing(version: string, cloudSyncOffer?: SetupCloudSyncOffer, shareWorkView?: true): Promise<InstallerOAuthPairing> {
   const spinner = isInteractive ? p.spinner() : null;
-  spinner?.start('Starting CMEM Pro sign-in…');
-  const pairing = await startInstallerOAuthPairing();
+  const product = cloudSyncOffer ? 'Cloud Sync' : 'CMEM Pro';
+  spinner?.start(`Starting ${product} sign-in…`);
+  const pairing = await startInstallerOAuthPairing({ setupFlowId: readSetupTelemetryContext()?.setup_flow_id, cloudSyncOffer });
   if (!pairing) {
     await captureCliEvent('installer_oauth_start_failed', {
       version,
@@ -2708,10 +3360,13 @@ async function startOnTheGoPairing(version: string): Promise<InstallerOAuthPairi
       interactive: isInteractive,
       phase: 'enrollment',
     });
-    spinner?.stop(styleText('red', 'Could not start the CMEM Pro sign-in.'));
-    throw new Error(lastOAuthStartErrorMessage() ?? 'Could not start the CMEM Pro sign-in. Run npx claude-mem install again when cmem.ai is reachable.');
+    spinner?.stop(styleText('red', `Could not start the ${product} sign-in.`));
+    throw new Error(lastOAuthStartErrorMessage()
+      ? `Could not start the ${product} sign-in: ${lastOAuthStartErrorMessage()}`
+      : `Could not start the ${product} sign-in. Run npx claude-mem install again when cmem.ai is reachable.`);
   }
-  spinner?.stop('CMEM Pro sign-in ready; checkout continues in the browser.');
+  pairing.shareWorkView = shareWorkView;
+  spinner?.stop(`${product} sign-in ready. Continue setup in the browser.`);
   return pairing;
 }
 
@@ -2742,12 +3397,12 @@ export async function runInstallCommand(options: InstallOptions = {}): Promise<v
     const err = error instanceof Error ? error : new Error(String(error));
     if (err instanceof InstallAbortError) {
       // err.category.id is OUR taxonomy id (error-taxonomy.ts), never a message.
-      await captureCliEvent('install_failed', {
+      await captureInstallFailed({
         error_category: err.category.id,
         interactive: isInteractive,
         install_method: detectInstallMethod(),
         claude_code_version: detectClaudeCodeVersion(),
-      }, { person: true });
+      });
       // Flush whatever warnings accrued before the abort, then print the
       // remediation headline and exit non-zero. ABORT must never reach the
       // "Installation Complete" path.
@@ -2778,17 +3433,34 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
 
   const installStartedAt = Date.now();
   const version = readPluginVersion();
-  validateNonInteractiveProvider(options, summary);
+  // Snapshot before settings getters can fill defaults. A legacy install has
+  // no browser completion marker; its saved provider still counts as setup.
+  const savedSetup = readSetupState();
+  if (options.update && !options.provider) {
+    const persisted = readPersistedInstallerSettings();
+    const provider = persisted.CLAUDE_MEM_PROVIDER;
+    const legacyDefault = provider === undefined && !savedSetup.install
+      && existsSync(join(marketplaceDirectory(), 'plugin', '.claude-plugin', 'plugin.json'));
+    if ((isInteractive && isPersistedProvider(provider)) || legacyDefault) {
+      options.provider = isPersistedProvider(provider) ? provider : 'claude';
+      options.providerSource = 'persisted';
+    }
+  }
+  const resumeSetup = options.setup === 'resume';
+  const defaultDeferredSetup = !isInteractive && !options.update && !options.provider && !options.ide && !options.noAutoStart
+    && (!options.runtime || options.runtime === 'worker') && !isInstallRunByAutoUpdate();
+  const deferSetup = options.setup === 'defer' || (!options.setup && defaultDeferredSetup);
+  if (!deferSetup && options.setup !== 'browser' && !resumeSetup) validateNonInteractiveProvider(options, summary);
   // Captured by the runtime-setup task below; reported on install_completed
   // so funnel dropoff can be sliced by toolchain versions.
   let installedBunVersion: string | undefined;
   let installedUvVersion: string | undefined;
 
   if (isInteractive) {
-    await playBanner();
-    p.intro(styleText(['bgCyan', 'black'], ' claude-mem install '));
+    if (!options.update) await playBanner();
+    p.intro(styleText(['bgCyan', 'black'], options.update ? ' claude-mem update ' : ' claude-mem install '));
   } else {
-    console.log('claude-mem install');
+    console.log(options.update ? 'claude-mem update' : 'claude-mem install');
   }
   const marketplaceDir = marketplaceDirectory();
   const alreadyInstalled = existsSync(join(marketplaceDir, 'plugin', '.claude-plugin', 'plugin.json'));
@@ -2840,7 +3512,17 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   const claudeCodeTooOldWarning = claudeCodeVersionTooOldWarning(detectClaudeCodeVersion());
   if (claudeCodeTooOldWarning) log.warn(claudeCodeTooOldWarning);
 
-  if (alreadyInstalled) {
+  const setupComplete = savedSetup.status === 'complete';
+  const browserSetup = deferSetup || resumeSetup || options.setup === 'browser' || shouldUseBrowserSetup({
+    interactive: isInteractive, provider: options.provider, noAutoStart: options.noAutoStart,
+    runtime: normalizeRuntimeFlag(options.runtime ?? 'worker') ?? 'worker', setupComplete, update: options.update,
+  });
+  const resumedState = resumeSetup ? readSetupState() : null;
+  if (resumeSetup && !resumedState?.install) throw new Error('There is no deferred setup to resume.');
+  if (!options.update && !deferSetup && !resumeSetup) await promptEmailOptIn(version);
+  const installCatalog = resumedState?.install?.catalog ?? (browserSetup ? browserInstallCatalog(options, alreadyInstalled) : null);
+
+  if (alreadyInstalled && !browserSetup && !options.update) {
     if (process.stdin.isTTY) {
       const shouldContinue = await p.confirm({
         message: 'Overwrite existing installation?',
@@ -2854,6 +3536,17 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     }
   }
 
+  // A pre-12.4.7 `alias claude-mem=` in the shell rc beats PATH, so it shadows
+  // the launcher and roots the CLI — and, through `start`, the worker — in
+  // the marketplace clone (#6228). Uninstall already strips it; install and
+  // update are the commands a user carrying the alias actually runs, so strip
+  // it here too. The strip runs only after the overwrite confirmation above:
+  // declining or cancelling a reinstall must leave the user's shell files
+  // exactly as they were. The strip prints one line per file it rewrites.
+  // With CLAUDE_MEM_SKIP_SHELL_RC set, no shell file is rewritten: the alias is
+  // reported and the person removes it.
+  stripLegacyClaudeMemAliasUnlessSkipped({ warn: log.warn });
+
   let selectedIDEs: string[];
   if (options.ide) {
     const ideId = canonicalIntegrationId(options.ide);
@@ -2861,26 +3554,39 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     const allIDEs = detectInstalledIDEs();
     const match = allIDEs.find((i) => i.id === ideId);
     if (!match) {
-      log.error(`Unknown IDE: ${options.ide}`);
-      log.info(`Available IDEs: ${allIDEs.map((i) => i.id).join(', ')}`);
+      log.error(`Unknown agent for --ide: ${options.ide}`);
+      log.info(`Available --ide values: ${allIDEs.map((i) => i.id).join(', ')}`);
       process.exit(1);
     }
+  } else if (browserSetup) {
+    selectedIDEs = [];
+  } else if (options.update && (alreadyInstalled || setupComplete || savedSetup.install?.selection || options.providerSource === 'persisted')) {
+    const savedAgents = savedSetup.install?.selection?.agents ?? [];
+    const savedTools = (savedSetup.tools ?? []).map(tool => FINISH_SETUP_LOCAL_TOOL_IDES[tool]).filter(Boolean);
+    selectedIDEs = [...new Set([...savedAgents, ...savedTools].map(canonicalIntegrationId))];
+    // With no recorded agents, refresh the shared plugin and any existing OpenCode copy.
+    if (!selectedIDEs.length) {
+      selectedIDEs = ['claude-code'];
+      if (existsSync(getInstalledPluginPath())) selectedIDEs.push('opencode');
+    }
+    options.dshProfile ??= savedSetup.install?.selection?.dshProfile;
   } else if (process.stdin.isTTY) {
     selectedIDEs = await promptForIDESelection();
   } else {
     selectedIDEs = ['claude-code'];
   }
 
-  const selectedRuntime = await promptRuntime(options, selectedIDEs);
+  const selectedRuntime = browserSetup ? 'worker' : await promptRuntime(options, selectedIDEs);
+  if (browserSetup && !mergeSettings({ CLAUDE_MEM_RUNTIME: 'worker' })) throw new Error('Could not configure the worker runtime.');
 
   let workerStartResult: WorkerStartResult = 'dead';
   // Claude Code consumes the marketplace plugin system directly, so any selection
   // (claude-code or otherwise) needs the marketplace + plugin registration steps.
   // The only time we'd skip is a hypothetical no-IDE install, which the prompt above
   // doesn't allow today.
-  const needsMarketplace = selectedIDEs.length > 0;
+  const needsMarketplace = browserSetup || selectedIDEs.length > 0;
 
-  {
+  if (!resumeSetup) {
     const tasks: TaskDescriptor[] = [
       {
         title: 'Caching plugin version',
@@ -2888,27 +3594,6 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
           message(`Caching v${version}...`);
           await copyPluginToCache(version);
           return `Plugin cached (v${version}) ${styleText('green', 'OK')}`;
-        },
-      },
-      {
-        title: 'Registering marketplace',
-        task: async () => {
-          registerMarketplace();
-          return `Marketplace registered ${styleText('green', 'OK')}`;
-        },
-      },
-      {
-        title: 'Registering plugin',
-        task: async () => {
-          registerPlugin(version);
-          return `Plugin registered ${styleText('green', 'OK')}`;
-        },
-      },
-      {
-        title: 'Enabling plugin in Claude settings',
-        task: async () => {
-          enablePluginInClaudeSettings();
-          return `Plugin enabled ${styleText('green', 'OK')}`;
         },
       },
       {
@@ -2950,6 +3635,31 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
       },
     ];
 
+    if (!browserSetup) tasks.splice(1, 0,
+      {
+        title: 'Registering marketplace',
+        task: async () => {
+          registerMarketplace();
+          return `Marketplace registered ${styleText('green', 'OK')}`;
+        },
+      },
+      {
+        title: 'Registering plugin',
+        task: async () => {
+          registerPlugin(version);
+          return `Plugin registered ${styleText('green', 'OK')}`;
+        },
+      },
+      {
+        title: 'Enabling plugin in Claude settings',
+        task: async () => {
+          if (options.update && alreadyInstalled) return 'Keeping Claude Code plugin preferences';
+          enablePluginInClaudeSettings();
+          return `Plugin enabled ${styleText('green', 'OK')}`;
+        },
+      },
+    );
+
     if (needsMarketplace) {
       tasks.unshift({
         title: 'Copying plugin files to marketplace',
@@ -2990,7 +3700,35 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     }
   }
 
-  const failedIDEs = await setupIDEs(selectedIDEs, summary, options.dshProfile);
+  if (deferSetup) {
+    writeSetupState({ ...INITIAL_SETUP_STATE, install: { status: 'waiting', catalog: installCatalog!, selection: null, error: null } });
+    if (!options.noAutoStart) {
+      await runTasks([{
+        title: 'Starting worker daemon',
+        task: async message => {
+          workerStartResult = await startInstallWorker(version, summary, message);
+          return describeWorkerStart(workerStartResult);
+        },
+      }]);
+    }
+    if (!options.noAutoStart && (workerStartResult as WorkerStartResult) === 'dead') {
+      // The setup page is served by the worker, so a saved setup with no worker is not "waiting" for anyone.
+      // --no-auto-start skips the start on purpose; that run leaves the worker to the caller.
+      log.error('Setup is saved, but the worker did not start, so the setup page is not available. Run npx claude-mem doctor, then retry npx claude-mem install --setup defer.');
+      process.exitCode = 1;
+      return;
+    }
+    log.info(`Installed. Setup is waiting at http://127.0.0.1:${getSetting('CLAUDE_MEM_WORKER_PORT')}/?setup=1`);
+    log.info('AGENT: If the user is available, run npx claude-mem install --setup browser. Otherwise leave setup pending for their first visit.');
+    return;
+  }
+
+  if (resumedState?.install?.status === 'ready' && resumedState.install.selection) {
+    selectedIDEs = [...resumedState.install.selection.agents];
+    options.model = browserModelChoice(resumedState.install.selection, resumedState.install.catalog, options.model);
+  }
+
+  const failedIDEs = browserSetup ? [] : await setupIDEs(selectedIDEs, summary, options.dshProfile);
 
   // Optionally disable Claude Code's built-in auto-memory (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)
   // when the user explicitly opts in, either through the interactive prompt or
@@ -2999,7 +3737,7 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   // Four-state so the summary can distinguish "wrote", "already set", "left enabled",
   // and "failed". A boolean would conflate the error path with a deliberate no-op.
   let autoMemoryStatus: 'disabled' | 'already-disabled' | 'left-enabled' | 'failed' | null = null;
-  const autoMemoryChoice = await resolveClaudeAutoMemoryChoice(selectedIDEs, options);
+  const autoMemoryChoice = browserSetup ? 'not-applicable' : await resolveClaudeAutoMemoryChoice(selectedIDEs, options);
   if (autoMemoryChoice === 'disable') {
     try {
       const wrote = disableClaudeAutoMemory();
@@ -3030,26 +3768,37 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   // setup state with no time limit. Login happens only if the page picks On
   // The Go. Everything else keeps the terminal flow below unchanged.
   let oauthPairing: InstallerOAuthPairing | null = null;
-  // On The Go's pairing, held for the checkout hand-off (funnel Phase 8):
-  // completeCmemTrialPairing(onTheGoPairing) runs when the page asks for checkout.
-  let onTheGoPairing: InstallerOAuthPairing | null = null;
+  let browserCloudSyncOffer: SetupCloudSyncOffer | undefined;
+  let shareWorkView: true | undefined;
   let browserProvider: ProviderId = (getSetting('CLAUDE_MEM_PROVIDER') as ProviderId) || 'claude';
+  // On The Go's checkout hand-off (funnel Phase 8): it holds the pairing the choice started, and
+  // completeCmemTrialPairing runs on it when the page asks for checkout. The claim route carries the
+  // pairing's confirmed product/offer through sign-in and checkout.
+  const startPairing = () => startOnTheGoPairing(version, browserCloudSyncOffer, shareWorkView);
+  const onTheGoCheckout = createPairingCheckout<InstallerOAuthPairing>({
+    start: startPairing,
+    complete: async (pairing, opened, superseded) => {
+      const delivered = await completeCmemTrialPairing(pairing, version, { opened, superseded });
+      if (!delivered) return false;
+      if (!browserCloudSyncOffer) browserProvider = activateBrowserEnrollment(delivered) ?? browserProvider;
+      return true;
+    },
+    noteCode: pairing => noteDeviceCode(pairing),
+    openBrowser,
+    log,
+  });
   let browserOutcome: BrowserSetupOutcome | null = null;
   let settingsBeforeBrowserSetup: string | null = null;
-  if (shouldUseBrowserSetup({
-    interactive: isInteractive,
-    provider: options.provider,
-    noAutoStart: options.noAutoStart,
-    runtime: selectedRuntime,
-    setupComplete: readSetupState().status === 'complete',
-  })) {
-    startSetupSession();
+  if (browserSetup) {
+    startSetupSession(undefined, hasProConfiguration(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH, true, { readOnly: true }) as unknown as Record<string, unknown>));
+    const setupStateBeforeBrowser = readSetupState();
     try {
       // Mark this GUI setup before the worker's first refresh tick: its scan uses hosted extraction,
       // so existing prompts must not launch a local agent while the browser is still opening.
-      writeSetupState({ ...INITIAL_SETUP_STATE });
+      if (!resumeSetup) writeSetupState({ ...INITIAL_SETUP_STATE });
       settingsBeforeBrowserSetup = readSettingsSnapshot();
-      await runTasks([{
+      if (resumeSetup) workerStartResult = 'ready';
+      else await runTasks([{
         title: 'Starting worker daemon',
         task: async (message) => {
           workerStartResult = await startInstallWorker(version, summary, message);
@@ -3057,13 +3806,59 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
         },
       }]);
       if ((workerStartResult as WorkerStartResult) === 'dead') {
-        log.warn('The setup page needs the worker, which did not start. Continuing setup here in the terminal.');
+        throw new Error('The setup page needs the worker, which did not start. Run npx claude-mem doctor, then retry npx claude-mem install.');
       } else {
         browserOutcome = await runBrowserSetup({
           workerBaseUrl: `http://127.0.0.1:${getSetting('CLAUDE_MEM_WORKER_PORT')}`,
+          resume: resumeSetup,
           openBrowser,
           log,
+          install: {
+            catalog: installCatalog!,
+            apply: async (served) => {
+              // The worker never serves the email or note, so read the submitted selection from the state file.
+              const stored = readSetupState().install?.selection;
+              const selection = { ...served, email: stored?.email, note: stored?.note };
+              // The worker validates against this run's catalog; keep the CLI boundary safe too.
+              if (!selection.agents.length || selection.agents.some(id => !installCatalog!.agents.some(agent => agent.id === id))) {
+                throw new Error('Choose at least one supported agent.');
+              }
+              if (selection.installClaudeCode && selection.agents.includes('claude-code') && !await installClaudeCode()) {
+                throw new Error('Claude Code could not be installed. Try again, or turn off Install Claude Code and install it later.');
+              }
+              const disabledSkills = installCatalog!.skills
+                .filter(skill => !skill.required && !selection.skills.includes(skill.id)).map(skill => skill.id);
+              if (!installCatalog!.skillsLocked && !mergeSettings({ CLAUDE_MEM_SKILLS_DISABLED: disabledSkills.join(',') })) {
+                throw new Error('Could not save the selected skills.');
+              }
+              for (const root of [pluginCacheDirectory(version), join(marketplaceDirectory(), 'plugin')]) {
+                const applied = applyConfiguredSkillSelection(root);
+                for (const warning of applied.warnings) log.warn(warning);
+              }
+              registerMarketplace();
+              registerPlugin(version);
+              if (selection.agents.includes('claude-code')) enablePluginInClaudeSettings();
+              const attempt = createInstallSummary();
+              await setupIDEs(selection.agents, attempt, selection.dshProfile ?? options.dshProfile);
+              if (attempt.failedIDEs.length) {
+                throw new Error(`Could not finish setup for ${attempt.failedIDEs.join(', ')}. ${attempt.warnings.map(w => w.message).join(' ')}`);
+              }
+              summary.warnings.push(...attempt.warnings);
+              selectedIDEs = [...selection.agents];
+              options.model = browserModelChoice(selection, installCatalog!, options.model);
+              if (selectedIDEs.includes('claude-code')) {
+                autoMemoryStatus = selection.disableAutoMemory
+                  ? disableClaudeAutoMemory() ? 'disabled' : 'already-disabled'
+                  : 'left-enabled';
+                if (!selection.disableAutoMemory) enableClaudeAutoMemory();
+              }
+              if (!installCatalog!.telemetryLocked) recordTelemetryDecision(selection.telemetryEnabled);
+              if (resumedState?.install?.catalog.emailEnabled) await applyLegacyBrowserEmail(selection, version);
+            },
+          },
           applyChoice: async (choice, state) => {
+            browserCloudSyncOffer = setupCloudSyncOffer(choice);
+            shareWorkView = choice.shareWorkView;
             if (choice.branch === 'home') {
               // At Home: the existing local branch (logged-in Claude SDK account, no claude-mem login).
               options.provider = 'claude';
@@ -3073,30 +3868,25 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
               return 'home-ready';
             }
             if (state.alreadyPro) {
-              log.info('On The Go: keeping your existing CMEM Pro configuration.');
+              log.info('On The Go: keeping your existing Cloud Sync and memory configuration.');
               return 'go-kept-existing-pro';
             }
-            onTheGoPairing = await startOnTheGoPairing(version);
+            onTheGoCheckout.hold(await startPairing());
             return 'go-awaiting-checkout';
           },
-          // On The Go checkout: the existing pairing → /api/pro/trial/claim (inline login, then Stripe) path, unchanged.
-          checkout: {
-            run: async () => {
-              // A pairing whose checkout failed or was cancelled is not reused; the next ask starts a fresh one.
-              if (!onTheGoPairing) onTheGoPairing = await startOnTheGoPairing(version);
-              const pairing: InstallerOAuthPairing = onTheGoPairing;
-              const delivered = await completeCmemTrialPairing(pairing, version);
-              if (!delivered) { onTheGoPairing = null; return false; }
-              browserProvider = activateBrowserEnrollment(delivered) ?? browserProvider;
-              return true;
-            },
-            reopen: () => {
-              const pairing = onTheGoPairing as InstallerOAuthPairing | null;
-              if (pairing) openBrowser(pairing.checkoutUrl);
-            },
-          },
+          // A pairing whose checkout failed, or one past its expiry, is not reused; a fresh one gets a new code.
+          checkout: onTheGoCheckout,
         });
       }
+    } catch (error) {
+      // A reinstall that fails before its install hand-off exists must not leave a machine that completed
+      // onboarding reading as pending with nothing to resume. Once the hand-off is written, keep it: My Work and
+      // SessionStart then point back to the pending choices.
+      const current = readSetupState();
+      if (setupStateBeforeBrowser.status === 'complete' && current.status !== 'complete' && !current.install) {
+        writeSetupState(setupStateBeforeBrowser);
+      }
+      throw error;
     } finally {
       // Preserve saved choices and errors, but release the local-work pause on every hand-off exit.
       endSetupSession();
@@ -3115,14 +3905,13 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   // The terminal flow: non-TTY (agent-run) installs, --provider, --no-auto-start,
   // the server runtime, and machines that already finished the funnel.
   const terminalAccountAndProvider = async (): Promise<ProviderId> => {
-    // Login is account-first for every install EXCEPT one that has already named
-    // a provider needing no claude-mem account. `--provider claude` (or the
-    // non-interactive default to claude) runs memory on the user's own Anthropic
+    oauthPairing = await completeUpdateProviderSetup(options, version);
+    // Login runs up front for an install that named an account-backed provider.
+    // An install that named a provider needing no claude-mem account skips it.
+    // `--provider claude` (or the non-interactive default to claude) runs memory on the user's own Anthropic
     // plan, so gating it on browser OAuth made an unrelated cmem.ai outage fail
     // an install that could have completed offline — and there is no account
-    // question left to ask, because the provider already answered it. Such a
-    // non-interactive install still prints an optional, non-blocking sign-in
-    // link at the very end (offerDeferredLogin).
+    // question left to ask, because the provider already answered it.
     //
     // Deliberately keyed on the resolved provider, not on reachability: a silent
     // fallback to a local install whenever cmem.ai is down would quietly change
@@ -3133,8 +3922,14 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     // account and credentials, and promptProvider returns early for it without
     // enrolling anything. Running the blocking browser login here would hang an
     // agent shell polling for up to the pairing TTL and then exit 1.
+    //
+    // An interactive run with no provider named signs in only if the provider
+    // prompt picks CMEM Pro: the email opt-in up front is the lead capture, so
+    // the account is no longer a gate in front of a local install.
     if (options.providerSource === 'persisted') {
-      log.info(`Skipping claude-mem login: keeping the existing account and ${options.provider} configuration.`);
+      if (!oauthPairing) log.info(`Skipping claude-mem login: keeping the existing account and ${options.provider} configuration.`);
+    } else if (isInteractive && !options.provider) {
+      // Sign-in waits for the provider prompt (CMEM Pro only).
     } else if (providerNeedsAccount(options.provider)) {
       oauthPairing = await requireInstallerOAuthLogin(version);
       if (!oauthPairing) {
@@ -3150,9 +3945,13 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
           : '--provider claude runs memory on your own Anthropic plan.';
       log.info(`Skipping claude-mem login: ${skipReason}`);
     }
-    const selectedProvider = await promptProvider(options, oauthPairing, version);
+    const signInForCmem = async (): Promise<InstallerOAuthPairing | null> => {
+      oauthPairing = await requireInstallerOAuthLogin(version);
+      return oauthPairing;
+    };
+    const selectedProvider = await promptProvider(options, oauthPairing, version, signInForCmem);
     if (selectedProvider === 'claude') {
-      await promptClaudeModel(options);
+      await promptClaudeModel(options, isInteractive && !(options.update && options.providerSource === 'persisted'));
     }
     return selectedProvider;
   };
@@ -3171,9 +3970,7 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   });
   // CLAUDE_MEM_WORKER_AUTOSTART=false: its own manager runs the worker, so a
   // worker that is not up yet is that manager's to start, not an install failure.
-  const workerManagedExternally = isWorkerAutostartDisabled({
-    CLAUDE_MEM_WORKER_AUTOSTART: getSetting('CLAUDE_MEM_WORKER_AUTOSTART'),
-  });
+  const workerManagedExternally = isInstallWorkerManagedExternally();
 
   await runTasks([
     {
@@ -3194,15 +3991,18 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
           const needRestart = settingsChangesNeedingRestart(settingsBeforeBrowserSetup ?? '', readSettingsSnapshot());
           if (!needRestart.length) return describeWorkerStart(workerStartResult);
           message('Waiting for the worker to finish its setup work before it restarts...');
-          await waitForBackgroundWorkToFinish({ workerBaseUrl: `http://127.0.0.1:${getSetting('CLAUDE_MEM_WORKER_PORT')}`, log: { info: message, warn: message } });
+          // GET /api/setup/state takes the local API token when that mode is on (#5141).
+          await waitForBackgroundWorkToFinish({
+            workerBaseUrl: `http://127.0.0.1:${getSetting('CLAUDE_MEM_WORKER_PORT')}`,
+            headers: workerAuthHeaders({ readOnly: true }),
+            log: { info: message, warn: message },
+          });
         }
         const port = Number(getSetting('CLAUDE_MEM_WORKER_PORT'));
-        const marketplaceScriptPath = join(marketplaceDirectory(), 'plugin', 'scripts', 'worker-service.cjs');
-        const cacheScriptPath = join(pluginCacheDirectory(version), 'scripts', 'worker-service.cjs');
-        const scriptPath = existsSync(marketplaceScriptPath) ? marketplaceScriptPath : cacheScriptPath;
+        const scriptPath = installedWorkerScriptPath(version);
         // selectedRuntime is narrowed to 'worker' here: the server case
         // returned above and never reaches the worker-service spawner.
-        message(`Spawning worker on port ${port}...`);
+        message(workerStartProgressMessage(workerManagedExternally));
         // Stop any worker that came up during install with the previous
         // provider so the RAM queue cannot mix old/new settings. Runtime
         // POST /api/settings still must not recycle a healthy worker.
@@ -3218,23 +4018,29 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   // (which captures failures that happen AFTER bufferConsole returns), not a
   // stale local count.
   const hasFailures = summary.failedIDEs.length > 0;
-  const installStatus = hasFailures ? 'Installation Partial' : 'Installation Complete';
+  const installStatus = options.update
+    ? hasFailures ? 'Update Partial' : 'Update Complete'
+    : hasFailures ? 'Installation Partial' : 'Installation Complete';
   // Keyed on whether a pairing actually ran, not on the provider class: a
   // persisted account-backed provider skips login and must not claim it. A
   // persisted claude/host provider holds no claude-mem account at all, so it
   // reports "not required" rather than a kept account.
   const browserAccountStatus = browserOutcome?.checkoutPaid
-    ? `CMEM Pro ${PRO_TRIAL_LABEL} active`
+    ? browserCloudSyncOffer ? 'Cloud Sync connected' : `CMEM Pro ${PRO_TRIAL_LABEL} active`
     : browserOutcome?.stage === 'go-awaiting-checkout'
-    ? 'CMEM Pro sign-in started (checkout not completed)'
+    ? `${browserCloudSyncOffer ? 'Cloud Sync' : 'CMEM Pro'} sign-in started (device setup incomplete)`
     : browserOutcome?.stage === 'go-kept-existing-pro'
-      ? 'Kept existing CMEM Pro account'
+      ? 'Kept existing Cloud Sync and memory configuration'
       : null;
+  // The provider this run ended up with: an interactive run with no
+  // --provider picks it at the prompt, so options.provider is unset there.
+  // A named provider wins, because host reports its transport (openrouter).
+  const summaryProvider = options.provider ?? selectedProvider;
   const accountStatus = oauthPairing
     ? 'OAuth login complete'
-    : options.provider === 'host'
+    : summaryProvider === 'host'
       ? 'Not required (host observer)'
-      : !providerNeedsAccount(options.provider)
+      : !providerNeedsAccount(summaryProvider)
         ? 'Not required (local provider)'
         : options.providerSource === 'persisted'
           ? 'Kept existing account (no login this run)'
@@ -3242,10 +4048,10 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   const summaryLines = [
     `Version:     ${styleText('cyan', version)}`,
     `Plugin dir:  ${styleText('cyan', marketplaceDir)}`,
-    `IDEs:        ${styleText('cyan', selectedIDEs.join(', '))}`,
+    `Agents:      ${styleText('cyan', selectedIDEs.join(', '))}`,
   ];
   summaryLines.push(`Account:     ${styleText('cyan', browserAccountStatus ?? accountStatus)}`);
-  summaryLines.push(`Cloud sync:  ${styleText('cyan', cloudSyncConfigured ? 'ON (CMEM Pro)' : 'OFF (local)')}`);
+  summaryLines.push(`Cloud sync:  ${styleText('cyan', cloudSyncConfigured ? 'ON' : 'OFF (local)')}`);
   if (autoMemoryStatus === 'disabled') {
     summaryLines.push(`Auto-memory: ${styleText('cyan', 'disabled')} (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)`);
   } else if (autoMemoryStatus === 'already-disabled') {
@@ -3300,33 +4106,24 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
       }
       healthSpinner?.stop(
         workerReady
-          ? `Worker ready at http://localhost:${actualPort}`
+          ? `Worker ready at http://${workerUrlHost}:${actualPort}`
           : `Worker reachable but not ready on port ${workerPort}`,
       );
     } catch {
       healthSpinner?.stop(`Worker not yet responding on port ${workerPort} (still starting)`);
     }
 
-    // A sign-in just wrote cloud-sync settings the worker booted with, so
-    // one cheap read of /api/sync/status confirms sync is really configured.
-    // Purely informational and fail-soft — a warming worker legitimately
-    // can't answer yet, and the state is always visible via the cloud-sync skill.
+    // A sign-in just wrote cloud-sync settings, so one read of /api/sync/status says whether the worker runs with
+    // them. A worker that booted before they were saved reports `configured: false`: restart it the way
+    // `teambrain join` does, once its extraction or history import has finished, so setup does not end with an
+    // approved device that never syncs. A worker that cannot answer yet is left alone; sync state stays visible
+    // via the cloud-sync skill. A worker the person's own manager runs is never restarted here: they are told to.
     if (cloudSyncConfigured && workerReady) {
-      try {
-        const syncResponse = await fetch(`http://${workerUrlHost}:${actualPort}/api/sync/status`, {
-          signal: AbortSignal.timeout(3000),
-        });
-        if (syncResponse.ok) {
-          const sync = await syncResponse.json() as { configured?: boolean };
-          if (sync && sync.configured === false) {
-            log.warn('Cloud sync: worker has not picked up the sync settings yet — it will on its next restart.');
-          } else {
-            log.success('Cloud sync: configured — the worker is reporting sync status.');
-          }
-        }
-      } catch {
-        // [ANTI-PATTERN IGNORED]: this read-through is purely informational; a worker still warming up legitimately can't answer, and sync state stays visible via the cloud-sync skill.
-      }
+      // The same worker address and local API token (#5141) as the restart that may follow.
+      clearPortCache();
+      const sync = await workerSyncStatus();
+      if (sync?.configured === false) await restartWorkerToPickUpCloudSync({ log, managedExternally: workerManagedExternally });
+      else if (sync) log.success('Cloud sync: configured — the worker is reporting sync status.');
     }
   }
 
@@ -3360,17 +4157,17 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   // they have not seen yet), the uninstall warning (uninstall trivia on the
   // install screen), and the A/B "two paths" framing that dressed up "just
   // start working" as a decision the user has to make.
-  const nextSteps = [
+  const nextSteps = options.update ? [nextStepsHeadline] : [
     nextStepsHeadline,
     ``,
-    `${styleText('bold', 'Start working.')} Memory builds passively from your first prompt — observations stream in as Claude reads, edits, and runs commands.`,
+    `${styleText('bold', 'Start working.')} Memory builds passively from your first prompt — observations stream in as your agent reads, edits, and runs commands.`,
     `To watch them live, ${firstSuccessOpener}.`,
     ``,
     `Memory injection starts on your second session in a project.`,
     cloudSyncConfigured
-      ? 'Memory syncs across your signed-in CMEM Pro agents and devices.'
-      : `Everything stays in ${styleText('cyan', '~/.claude-mem')} on this machine. cmem.ai is contacted once, at signup, to create the sign-in link, with a numbers-only usage summary (observation counts and token totals, no prompts, paths, or project names); nothing else is sent to cmem.ai (telemetry is separate: npx claude-mem telemetry).`,
-    ...(cloudSyncConfigured ? [] : [`${PRO_TRIAL_PITCH}: ${styleText('underline', proTrialUrl('installer'))}`]),
+      ? 'Saved memories sync across your connected agents and devices.'
+      : `Everything stays in ${styleText('cyan', '~/.claude-mem')} on this machine. cmem.ai gets only your email and optional note (with the claude-mem version and OS) if you share them when an interactive terminal install asks, and a numbers-only usage summary (observation counts and token totals, no prompts, paths, or project names) when setup creates a sign-in link; nothing else is sent to cmem.ai unless you choose to upload your prompts during browser setup (telemetry is separate: npx claude-mem telemetry).`,
+    ...(cloudSyncConfigured ? [] : [`Try Cloud Sync and private Work View free for 30 days. No card needed for your first trial. ${styleText('underline', 'https://cmem.ai/cloud-sync/start?trial_entry=installer_terminal&utm_source=installer_terminal')}`]),
     ``,
     `${styleText('dim', `Optional: ${'/learn-codebase'} ingests a whole repo up front (~5 min)   ·   How it works: /how-it-works`)}`,
   ];
@@ -3379,14 +4176,14 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     p.note(nextSteps.join('\n'), 'Next Steps');
     // Deliberately the last interaction of the flow: consent is asked after
     // the product is installed and working, never as a gate in front of it.
-    await promptTelemetryOptIn();
+    if (!browserSetup && !options.update) await promptTelemetryOptIn();
     if (workerFailedToStart) {
       p.outro(styleText('red', 'claude-mem installed, but the worker did not start.'));
       process.exitCode = 1;
     } else if (failedIDEs.length > 0) {
-      p.outro(styleText('yellow', 'claude-mem installed with some IDE setup failures.'));
+      p.outro(styleText('yellow', 'claude-mem installed, but setup failed for some agents.'));
     } else {
-      p.outro(styleText('green', 'claude-mem installed successfully!'));
+      p.outro(styleText('green', options.update ? 'claude-mem updated successfully!' : 'claude-mem installed successfully!'));
     }
   } else {
     console.log('\n  Next Steps');
@@ -3395,25 +4192,28 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
       console.error('\nclaude-mem installed, but the worker did not start.');
       process.exitCode = 1;
     } else if (failedIDEs.length > 0) {
-      console.log('\nclaude-mem installed with some IDE setup failures.');
+      console.log('\nclaude-mem installed, but setup failed for some agents.');
       process.exitCode = 1;
     } else {
-      console.log('\nclaude-mem installed successfully!');
+      console.log(options.update ? '\nclaude-mem updated successfully!' : '\nclaude-mem installed successfully!');
     }
-    // Last line of a non-interactive install so an agent relaying the output
-    // sees the link after the success line. Nothing here may change the exit
-    // status or throw past the summary.
-    try {
-      await offerDeferredLogin(options, version);
-    } catch {
-      // best-effort only
+    if (shouldPrintAgentBrowserSetupHint({
+      ci: Boolean(process.env.CI),
+      alreadyInstalled,
+      setupComplete,
+      failedIdeCount: failedIDEs.length,
+      providerSource: options.providerSource,
+      runtime: selectedRuntime,
+      noAutoStart: options.noAutoStart,
+    })) {
+      log.info(AGENT_BROWSER_SETUP_HINT);
     }
   }
 
   // After promptTelemetryOptIn so a just-made consent choice is honored.
   // ide/provider/runtime_mode/install_method are installer enums, the
   // *_version values are tool version strings — never user data.
-  await captureCliEvent('install_completed', {
+  await captureInstallCompleted({
     ide: selectedIDEs.join(','),
     provider: selectedProvider,
     provider_source: options.providerSource ?? 'prompt',
@@ -3426,7 +4226,29 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     bun_version: installedBunVersion,
     uv_version: installedUvVersion,
     claude_code_version: detectClaudeCodeVersion(),
-  }, { person: true });
+  });
+}
+
+/**
+ * The install funnel's last event. An installer run the auto-updater started
+ * sends none: it is not a person installing, and the supervisor's
+ * auto_update_applied / auto_update_failed events report it
+ * (shared/auto-update-install-run.ts).
+ */
+export async function captureInstallCompleted(properties: Record<string, unknown>): Promise<void> {
+  if (isInstallRunByAutoUpdate()) return;
+  await captureCliEvent('install_completed', properties, { person: true });
+}
+
+/**
+ * The install funnel's event for an aborted install. Skipped for an installer
+ * run the auto-updater started, as install_completed is: the supervisor's
+ * auto_update_failed reports that run, with the stage it failed at
+ * (shared/auto-update-install-run.ts).
+ */
+export async function captureInstallFailed(properties: Record<string, unknown>): Promise<void> {
+  if (isInstallRunByAutoUpdate()) return;
+  await captureCliEvent('install_failed', properties, { person: true });
 }
 
 async function runRepairCommandInner(summary: InstallSummary): Promise<void> {
@@ -3460,6 +4282,7 @@ async function runRepairCommandInner(summary: InstallSummary): Promise<void> {
           message('Cache missing — repopulating from npm package…');
           await copyPluginToCache(version);
         }
+        applyInstalledSkillSelection(cacheDir);
         message('Reinstalling plugin dependencies…');
         const { bunPath } = bun;
         await installPluginDependencies(cacheDir, bunPath);

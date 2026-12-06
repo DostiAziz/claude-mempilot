@@ -14,12 +14,20 @@ export const SERVER_BETA_ONLY_TOOL_NAMES = [
 
 const serverBetaOnlyToolNameSet = new Set<string>(SERVER_BETA_ONLY_TOOL_NAMES);
 
+/**
+ * Tools whose handlers require worker runtime (local search, note writes and raw tool I/O). Advertising them there only invites a call
+ * that always fails with unsupported_runtime.
+ */
+export const WORKER_ONLY_TOOL_NAMES = ['dumb_search', 'save_memory', 'get_tool_uses', 'get_review_stack', 'import_review_cards'] as const;
+
+const workerOnlyToolNameSet = new Set<string>(WORKER_ONLY_TOOL_NAMES);
+
 export function getAdvertisedMcpToolsForRuntime<T extends { name: string }>(
   allTools: readonly T[],
   runtime: SelectedRuntime
 ): T[] {
   if (runtime === 'server') {
-    return [...allTools];
+    return allTools.filter((tool) => !workerOnlyToolNameSet.has(tool.name));
   }
   logger.debug('SYSTEM', 'Filtering server-beta-only MCP tools from worker runtime advertisement', {
     runtime,

@@ -1,3 +1,11 @@
+/**
+ * Entry point for every agent hook: `claude-mem hook <agent> <event>`.
+ *
+ * The agent's adapter (src/cli/adapters/) turns its event payload into one
+ * shared shape, the event's handler (src/cli/handlers/) talks to the worker,
+ * and the result goes back in the form that agent expects. A hook must never
+ * stall or break the agent's session, so every failure path exits gracefully.
+ */
 import { readJsonFromStdin } from './stdin-reader.js';
 import { getPlatformAdapter } from './adapters/index.js';
 import { AdapterRejectedInput } from './adapters/errors.js';
@@ -24,7 +32,10 @@ import { captureCliEvent } from '../services/telemetry/cli-telemetry.js';
 import { settleHookSpoolNudges } from './spool-hook-event.js';
 import { canonicalIntegrationId } from '../shared/integration-id.js';
 import { logger } from '../utils/logger.js';
-import { spoolWorkStateInstruction, workStateModelText } from './work-state-telemetry.js';
+import { loadFromFileOnce } from '../shared/hook-settings.js';
+import { isObserverCaptureEnabled } from '../shared/observer-capture.js';
+import { isPluginDisabledInCodexConfig } from '../shared/plugin-state.js';
+import { GROK_BUILD_PLATFORM_SOURCE } from '../shared/platform-source.js';
 
 export interface HookCommandOptions {
   skipExit?: boolean;
@@ -60,6 +71,17 @@ export function isNonBlockingHookInputError(error: unknown): boolean {
     (lower.includes('missing') || lower.includes('does not exist'));
 }
 
+/**
+ * The host the handlers record. Grok Build loads the Claude Code plugin, so its
+ * hooks arrive as `hook claude-code <event>` and keep the claude-code adapter,
+ * which reads Grok's camelCase payload. Grok sets GROK_HOOK_EVENT in every hook's
+ * environment, which tells its sessions apart from Claude Code's (#6419).
+ */
+export function hookHostPlatform(platform: string, environment: NodeJS.ProcessEnv = process.env): string {
+  if (platform === 'claude-code' && environment.GROK_HOOK_EVENT) return GROK_BUILD_PLATFORM_SOURCE;
+  return platform;
+}
+
 async function executeHookPipeline(
   adapter: ReturnType<typeof getPlatformAdapter>,
   handler: ReturnType<typeof getEventHandler>,
@@ -70,16 +92,14 @@ async function executeHookPipeline(
   options: HookCommandOptions
 ): Promise<number> {
   const input = adapter.normalizeInput(rawInput);
-  input.platform = platform;
+  input.platform = hookHostPlatform(platform);
   const result = await handler.execute(input);
 
   // MODEL_CONTEXT: the only stdout JSON emit, via the platform adapter.
-  const { workStateTelemetry, ...modelResult } = result;
-  const output = emitModelContext(adapter, modelResult, event, input.hostEvent ?? hostEvent);
+  emitModelContext(adapter, result, event, input.hostEvent ?? hostEvent);
+  // Await the write before the handoff wait: a pipe closed meanwhile must reach the
+  // HookStdoutError path, not become an unhandled rejection.
   await waitForModelContext();
-  if (workStateTelemetry) {
-    spoolWorkStateInstruction(input, workStateModelText(output), workStateTelemetry === 'measure' ? undefined : workStateTelemetry);
-  }
   const exitCode = result.exitCode ?? HOOK_EXIT_CODES.SUCCESS;
   // A write hook spooled its event and started a nudge to the worker; let it
   // land (≤ 250 ms) so the drain starts now — process.exit would kill it.
@@ -101,15 +121,35 @@ export async function hookCommand(rawPlatform: string, event: string, options: H
   // Antigravity the envelope's shape decides whether the user's tool call is
   // allowed — a fallback shaped for the wrong event denies it outright.
   let hostEvent: string | undefined;
+  // Install before loading settings: creation/migration/read warnings from the
+  // loader must follow the same quiet-on-success discipline as handler output.
+  const stderrBuffer = installHookStderrBuffer();
 
   // #3106: env opt-out for the high-frequency tool hooks. Checked before stdin
   // and handler work, and still emits the no-op envelope so the host gets
   // valid JSON.
-  if (isToolHookDisabledByEnv(event)) {
-    const adapter = getPlatformAdapter(platform);
-    emitModelContext(adapter, buildNoOpResult(event), event, hostEvent);
-    await exitGraceful(options);
-    return HOOK_EXIT_CODES.SUCCESS;
+  let hookDisabled: boolean;
+  try {
+    hookDisabled = isToolHookDisabledByEnv(event)
+      // Codex runs these hooks from the user's hooks.json even with the plugin
+      // switched off, so the plugin toggle is honoured here.
+      || ((platform === 'codex' || platform === 'codex-cli') && isPluginDisabledInCodexConfig())
+      // Codex still needs the pipeline with capture off: its PostToolUse is how a
+      // compacted thread gets its memory timeline back. The handler skips the write.
+      || (event === 'observation' && platform !== 'codex' && platform !== 'codex-cli' && !isObserverCaptureEnabled(loadFromFileOnce()));
+  } catch (error) {
+    stderrBuffer.restore();
+    throw error;
+  }
+  if (hookDisabled) {
+    try {
+      const adapter = getPlatformAdapter(platform);
+      emitModelContext(adapter, buildNoOpResult(event), event, hostEvent);
+      await exitGraceful(options);
+      return HOOK_EXIT_CODES.SUCCESS;
+    } finally {
+      stderrBuffer.restore();
+    }
   }
 
   // Hook IO Discipline (issue #2292):
@@ -119,8 +159,6 @@ export async function hookCommand(rawPlatform: string, event: string, options: H
   //
   // To bypass the buffer for a specific write, use emitDiagnostic from
   // src/shared/hook-io.ts. Direct process.stderr.write calls are buffered.
-  const stderrBuffer = installHookStderrBuffer();
-
   const adapter = getPlatformAdapter(platform);
   const handler = getEventHandler(event);
 

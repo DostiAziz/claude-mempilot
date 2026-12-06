@@ -18,8 +18,7 @@ import { isCmemGatewayUrl, isKeyAllowedForEndpoint } from '../../shared/cmem-gat
 import { isOpenRouterApiUrl, resolveOpenRouterChatCompletionsUrl } from '../../shared/openrouter-base-url.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
-import { applyDecisions, groupIdFor, groupingInput, LEDGER_DIR, readCandidates, readLedger, writeJsonAtomic } from './request-groups.mjs';
-import { humanRequestTitle, requestText } from './request-projection.mjs';
+import { applyDecisions, groupIdFor, groupingInput, LEDGER_DIR, placeholderTitleFromAsk, readCandidates, readHashOf, readLedger, writeJsonAtomic } from './request-groups.mjs';
 
 const DAY_MS = 86400000;
 const iso = (epoch) => new Date(epoch).toISOString();
@@ -153,11 +152,13 @@ export function jevClient({ url, apiKey, model = null, fetchImpl = fetch }) {
       const body = JSON.stringify(model ? { model, state, questions } : { state, questions });
       const bytes = Buffer.byteLength(body, 'utf8');
       if (bytes > MAX_DECISION_BODY_BYTES) throw new Error(`Jev request is ${bytes} bytes; the decisions gateway takes at most ${MAX_DECISION_BODY_BYTES}. It is not trimmed: this conversation goes to the grouping agent instead.`);
-      let response;
+      let response, text;
       try {
         response = await fetchImpl(url, { method: 'POST', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(DECISION_TIMEOUT_MS) });
+        // Headers do not complete the request. A broken or timed-out body is
+        // a transport failure too, not a permanently invalid work-state item.
+        text = await response.text();
       } catch (error) { throw new Error(`Jev request failed: ${error instanceof Error ? error.message : String(error)}`); }
-      const text = await response.text();
       let parsed = null;
       try { parsed = JSON.parse(text); } catch { /* A non-JSON body is reported below with its status. */ }
       if (!response.ok) {
@@ -209,19 +210,16 @@ export async function judgeConversation(conversation, openRequests, judge) {
   };
 }
 
-/** The title a request of one conversation starts with: the goal from its opening ask, as the card shows it. */
-function ownTitle(openingAsk) {
-  return humanRequestTitle(openingAsk) || requestText(openingAsk, 120) || 'Untitled request';
-}
-
 /** Route every undecided conversation of the window, earliest first, one project root at a time:
  * `rules` first, then `judge` (Jev) when the install has one. A join writes the conversation into the
  * request through the same decisions `apply` takes, with a `judge` link whose evidence names the judge
  * and its score, and records the request's root; a suggestion makes the conversation its own request
- * and keeps the pick in the ledger's `suggestions` for the owner; `new` makes it its own request. A
- * conversation no judge can place (no code link and no Jev, a refused or failed call) stays undecided
- * for the grouping agent. With `apply` the ledger is written after every decision; otherwise this is
- * the plan, decided as if each earlier decision had been written. */
+ * and keeps the pick in the ledger's `suggestions` for the owner; `new` makes it its own request. A request
+ * started here is titled with the placeholder copied from its opening ask until the refresh's naming step
+ * writes its title (request-groups.mjs placeholderTitleFromAsk). A conversation no judge can place (no
+ * code link and no Jev, a refused or failed call) stays undecided for the grouping agent. With `apply` the
+ * ledger is written after every decision; otherwise this is the plan, decided as if each earlier decision
+ * had been written. */
 export async function routeUndecided({ dir = LEDGER_DIR, database, judge = null, now = Date.now(), days = 14, apply = false }) {
   const judges = [rulesJudge, ...(judge ? [judge] : [])];
   const ledger = readLedger(dir);
@@ -230,7 +228,9 @@ export async function routeUndecided({ dir = LEDGER_DIR, database, judge = null,
   const skip = new Set();
   const routed = [], unplaced = [];
   let working = ledger.groups;
-  const persist = () => { if (apply) writeJsonAtomic(join(dir, 'request-groups.json'), working); };
+  // The hash of the request-groups.json `working` was read from: a shared write refuses it once another writer replaced that file.
+  let readHash = readHashOf(ledger, 'request-groups.json');
+  const persist = () => { if (apply) writeJsonAtomic(join(dir, 'request-groups.json'), working, { readHash }); };
   for (;;) {
     const input = groupingInput({ ...ledger, groups: working }, database, { sinceEpoch, limit: Infinity, skip });
     if (!input.conversations.length) break;
@@ -263,9 +263,14 @@ export async function routeUndecided({ dir = LEDGER_DIR, database, judge = null,
       }
       // Applied runs re-read the ledger before each write: the owner may have answered a suggestion (or
       // another run decided this conversation) while the judge was awaited, and that answer must survive.
-      // Between this read and persist() nothing is awaited, so no other write can land in between.
+      // Nothing is awaited between this read and persist(), but another process (the worker, a CLI) can still
+      // write the file in between. With shared state on, persist() passes this read's hash and the shared write
+      // refuses the decision when the file changed since; running the judge again re-reads and decides again.
+      // With shared state off there is no such check: a write landing in that window is overwritten.
       if (apply) {
-        working = readLedger(dir).groups;
+        const current = readLedger(dir);
+        working = current.groups;
+        readHash = readHashOf(current, 'request-groups.json');
         if (working.conversations[key] || working.ignored?.[key]) { skip.add(key); continue; }
       }
       // The request picked, as the ledger holds it now: an owner Join meanwhile may have moved it into another
@@ -282,7 +287,7 @@ export async function routeUndecided({ dir = LEDGER_DIR, database, judge = null,
         skip.add(key);
         continue;
       }
-      const title = ownTitle(conversation.openingAsk);
+      const title = placeholderTitleFromAsk(conversation.openingAsk);
       const decisions = target
         ? { groups: [{ title: target.title, conversations: [target.anchor, key], links: [{ kind: 'judge', conversations: [target.anchor, key], evidence: verdict.evidence }], ...(typeof root === 'string' && root ? { projectRoot: root } : {}) }] }
         : { groups: [{ title, conversations: [key] }] };
@@ -306,12 +311,19 @@ export async function routeUndecided({ dir = LEDGER_DIR, database, judge = null,
 /** The owner's answer to a suggestion. `join` moves the conversation into the suggested request through
  * the same decisions `apply` takes; `not-this` keeps (or makes) it a request of its own and records that
  * the owner declined. Null when no open suggestion exists for the conversation. */
-export function decideSuggestion({ dir, database, conversationKey, action, now = Date.now() }) {
+export function decideSuggestion({ dir, database, conversationKey, action, now = Date.now(), writeGroups, ledger: suppliedLedger, resolution }) {
   if (!['join', 'not-this'].includes(action)) throw new TypeError(`action must be join or not-this, got ${action}.`);
-  const ledger = readLedger(dir);
+  const ledger = suppliedLedger ?? readLedger(dir);
   const groups = ledger.groups;
-  const suggestion = groups.suggestions?.[conversationKey];
-  if (!suggestion || suggestion.status !== 'open') return null;
+  const suggestion = resolution?.suggestion ?? groups.suggestions?.[conversationKey];
+  if (!suggestion || (!resolution && suggestion.status !== 'open')) return null;
+  if (resolution) {
+    groups.suggestions ??= {};
+    groups.suggestions[conversationKey] = { ...suggestion, status: 'open' };
+    // Not-this is an explicit fresh placement decision even when the selected
+    // concurrent head had already joined this conversation into the target.
+    if (action === 'not-this' && groups.conversations[conversationKey] === suggestion.requestId) delete groups.conversations[conversationKey];
+  }
   const request = groups.groups[suggestion.requestId];
   let next;
   if (action === 'join') {
@@ -328,7 +340,7 @@ export function decideSuggestion({ dir, database, conversationKey, action, now =
       title: request.title, conversations: [request.anchor, conversationKey, ...brought],
       links: [{ kind: 'judge', conversations: [request.anchor, conversationKey], evidence: `Owner joined on the judge's suggestion. ${suggestion.evidence}` }, ...broughtLinks],
       ...(typeof request.projectRoot === 'string' && request.projectRoot ? { projectRoot: request.projectRoot } : {}),
-    }] }, { database, now, excludedPromptIds: ledger.agentWrittenPromptIds });
+    }] }, { database, now, excludedPromptIds: ledger.agentWrittenPromptIds, enrichGroupIds: resolution?.groupKeys ?? null });
     next.suggestions[conversationKey] = { ...suggestion, status: 'joined', resolvedAt: iso(now) };
     // Open suggestions aimed at the request this Join absorbed now point at the request that holds it.
     if (ownId && !next.groups[ownId]) for (const [other, entry] of Object.entries(next.suggestions)) {
@@ -338,11 +350,12 @@ export function decideSuggestion({ dir, database, conversationKey, action, now =
     if (groups.conversations[conversationKey]) next = structuredClone(groups);
     else {
       const [candidate] = readCandidates(database, { conversationKeys: [conversationKey], excludedPromptIds: ledger.agentWrittenPromptIds });
-      next = applyDecisions(groups, { groups: [{ title: ownTitle(candidate?.firstAsk ?? ''), conversations: [conversationKey] }] }, { database, now, excludedPromptIds: ledger.agentWrittenPromptIds });
+      next = applyDecisions(groups, { groups: [{ title: placeholderTitleFromAsk(candidate?.firstAsk ?? ''), conversations: [conversationKey] }] }, { database, now, excludedPromptIds: ledger.agentWrittenPromptIds, enrichGroupIds: resolution?.groupKeys ?? null });
     }
     next.suggestions = { ...(next.suggestions ?? {}), [conversationKey]: { ...suggestion, status: 'declined', resolvedAt: iso(now), evidence: `Owner declined: not part of "${request?.title ?? suggestion.requestId}". ${suggestion.evidence}` } };
     next.updatedAt = iso(now);
   }
-  writeJsonAtomic(join(dir, 'request-groups.json'), next);
+  if (writeGroups) writeGroups(next);
+  else writeJsonAtomic(join(dir, 'request-groups.json'), next);
   return { status: next.suggestions[conversationKey].status, requestId: next.conversations[conversationKey] ?? null };
 }

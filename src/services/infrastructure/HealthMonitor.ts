@@ -4,6 +4,7 @@ import { logger } from '../../utils/logger.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { isConnectionRefusedError, isUnbindablePortError } from '../../shared/connection-errors.js';
+import { localApiTokenHeadersFor } from '../../shared/local-api-token.js';
 
 function getWorkerHost(): string {
   return SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_WORKER_HOST;
@@ -23,14 +24,42 @@ function formatHostForUrl(host: string): string {
 // healthy worker's sub-100ms response and below every caller's retry budget.
 const HEALTH_PROBE_TIMEOUT_MS = 5_000;
 
+function localWorkerOrigin(port: number): string {
+  return `http://${formatHostForUrl(getWorkerHost())}:${port}`;
+}
+
+/**
+ * The local API token (#5141) as headers for the probe this process makes. Read from
+ * settings.json alone, like the worker reads it, and decided by the one shared rule
+ * (localApiTokenHeadersFor): a host naming another machine never gets it, and neither
+ * does an explicit CLAUDE_MEM_WORKER_URL, unless the user names that host in
+ * CLAUDE_MEM_LOCAL_API_TOKEN_REMOTE_HOST (#6390).
+ */
+function localWorkerAuthHeaders(port: number, targetOrigin?: string): Record<string, string> {
+  const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH, false, { readOnly: true });
+  const localOrigin = localWorkerOrigin(port);
+  return localApiTokenHeadersFor({
+    token: settings.CLAUDE_MEM_LOCAL_API_TOKEN,
+    workerOrigin: targetOrigin ?? localOrigin,
+    // An explicit destination is somebody's configured CLAUDE_MEM_WORKER_URL, not this
+    // machine's worker: an empty local origin says so, so a loopback URL there (an SSH
+    // forward) never receives the token, while the https remote branch still can.
+    localOrigin: targetOrigin ? '' : localOrigin,
+    configuredHost: getWorkerHost(),
+    remoteTokenHost: settings.CLAUDE_MEM_LOCAL_API_TOKEN_REMOTE_HOST,
+  });
+}
+
 async function httpRequestToWorker(
-  port: number,
+  workerOrigin: string,
   endpointPath: string,
   method: string = 'GET',
   timeoutMs: number = HEALTH_PROBE_TIMEOUT_MS,
+  headers: Record<string, string> = {},
 ): Promise<{ ok: boolean; statusCode: number; body: string }> {
-  const response = await fetch(`http://${formatHostForUrl(getWorkerHost())}:${port}${endpointPath}`, {
+  const response = await fetch(`${workerOrigin}${endpointPath}`, {
     method,
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
     signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
   });
   let body = '';
@@ -200,20 +229,22 @@ export function probePortBind(port: number, timeoutMs: number = HEALTH_PROBE_TIM
 }
 
 async function pollEndpointUntilOk(
-  port: number,
+  workerOrigin: string,
   endpointPath: string,
   timeoutMs: number,
-  retryLogMessage: string
+  retryLogMessage: string,
+  headers: Record<string, string> = {},
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const remainingMs = deadline - Date.now();
       const result = await httpRequestToWorker(
-        port,
+        workerOrigin,
         endpointPath,
         'GET',
         Math.min(HEALTH_PROBE_TIMEOUT_MS, remainingMs),
+        headers,
       );
       if (result.ok) return true;
     } catch (error) {
@@ -231,12 +262,25 @@ async function pollEndpointUntilOk(
   return false;
 }
 
-export function waitForHealth(port: number, timeoutMs: number = 30000): Promise<boolean> {
-  return pollEndpointUntilOk(port, '/api/health', timeoutMs, 'Service not ready yet, will retry');
+/**
+ * `explicitWorkerOrigin` is the validated CLAUDE_MEM_WORKER_URL, for a caller
+ * reporting on a worker it does not run. Without it these probe host and port,
+ * which is what the daemon's duplicate gate and the port reclaim must ask about.
+ */
+export function waitForHealth(port: number, timeoutMs: number = 30000, explicitWorkerOrigin?: string): Promise<boolean> {
+  // /api/health is open in local API token mode (#5141): no token needed.
+  return pollEndpointUntilOk(explicitWorkerOrigin ?? localWorkerOrigin(port), '/api/health', timeoutMs, 'Service not ready yet, will retry');
 }
 
-export function waitForReadiness(port: number, timeoutMs: number = 30000): Promise<boolean> {
-  return pollEndpointUntilOk(port, '/api/readiness', timeoutMs, 'Worker not ready yet, will retry');
+export function waitForReadiness(port: number, timeoutMs: number = 30000, explicitWorkerOrigin?: string): Promise<boolean> {
+  // /api/readiness takes the local API token (#5141). An explicit origin is the worker the
+  // person configured in CLAUDE_MEM_WORKER_URL, so it is the one destination the shared
+  // rule (#6390) can authorize for a remote worker; without this, a ready remote worker
+  // answers /api/health and then 401s on every readiness poll, so callers report warming.
+  if (explicitWorkerOrigin) {
+    return pollEndpointUntilOk(explicitWorkerOrigin, '/api/readiness', timeoutMs, 'Worker not ready yet, will retry', localWorkerAuthHeaders(port, explicitWorkerOrigin));
+  }
+  return pollEndpointUntilOk(localWorkerOrigin(port), '/api/readiness', timeoutMs, 'Worker not ready yet, will retry', localWorkerAuthHeaders(port));
 }
 
 export async function waitForPortFree(port: number, timeoutMs: number = 10000): Promise<boolean> {
@@ -258,7 +302,7 @@ export async function httpShutdown(port: number, reason: 'stop' | 'restart' = 's
     // reason tag lets the worker report shutdown_reason: 'restart' on its
     // worker_stopped telemetry instead of a generic 'stop'.
     const endpointPath = reason === 'restart' ? '/api/admin/shutdown?reason=restart' : '/api/admin/shutdown';
-    const result = await httpRequestToWorker(port, endpointPath, 'POST');
+    const result = await httpRequestToWorker(localWorkerOrigin(port), endpointPath, 'POST', HEALTH_PROBE_TIMEOUT_MS, localWorkerAuthHeaders(port));
     if (!result.ok) {
       logger.warn('SYSTEM', 'Shutdown request returned error', { status: result.statusCode });
       return false;
@@ -279,7 +323,7 @@ export async function getRunningWorkerVersion(
   timeoutMs: number = HEALTH_PROBE_TIMEOUT_MS,
 ): Promise<string | null> {
   try {
-    const result = await httpRequestToWorker(port, '/api/health', 'GET', timeoutMs);
+    const result = await httpRequestToWorker(localWorkerOrigin(port), '/api/health', 'GET', timeoutMs);
     if (!result.ok) return null;
     const data = JSON.parse(result.body) as { version: string };
     return data.version;

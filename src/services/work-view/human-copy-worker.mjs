@@ -2,6 +2,7 @@ import { readFile, writeFile, mkdir, rename, appendFile } from 'node:fs/promises
 import { join, dirname } from 'node:path';
 import { createHumanCopyInput, humanCopyFingerprint, validateHumanCopy, HUMAN_COPY_INSTRUCTIONS } from './human-copy.mjs';
 import { endpointRejectsReasoningField, isUnknownReasoningParameter, rememberEndpointRejectsReasoningField } from '../worker/reasoning-budget.js';
+import { redactJsonStrings } from '../../utils/redaction.js';
 
 function fitText(value, limit) {
   if (typeof value !== 'string') return value;
@@ -42,6 +43,7 @@ function safeFailureReason(error) {
   if (message === 'Invalid summary JSON.') return 'Invalid summary JSON';
   if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return 'Request timed out';
   if (error?.name === 'SyntaxError') return 'Invalid JSON response';
+  if (error?.isOutputRejection && error instanceof TypeError && message) return message.endsWith('.') ? message.slice(0, -1) : message;
   return 'Summary request failed';
 }
 
@@ -111,12 +113,17 @@ export function chatCompletionsHumanCopyProvider({ url, apiKey, model, fallbackM
 // inside My Work's 6-hour staleness threshold (STALE_AFTER_MS, status-normalization.ts), so wording recovers after a
 // top-up or a rate window passes, before the card would read as stale.
 const MAX_RETRY_MS = 60 * 60 * 1000;
+// How many times one unchanged request version is sent after the model's answer is rejected (empty, not JSON, or
+// failing validateHumanCopy) before it waits for new input or settings. #6037 measured 47,264 failures in 104,869
+// calls (about 45%) on a small local model. Three tries leave about 9% (0.45^3) of valid inputs unworded until the
+// input changes, and cap a rejected input version at 3 calls instead of one every retryMs, forever.
+export const MAX_OUTPUT_REJECTION_ATTEMPTS = 3;
 
 export class HumanCopyWorker {
-  constructor({ provider, cachePath = null,
+  constructor({ provider, cachePath = null, persistSharedCopy = null,
     concurrency = 2, quietMs = 6000, maxWaitMs = 20000, minIntervalMs = 60000, retryMs = 60000, maxRetryMs = MAX_RETRY_MS,
     now = Date.now, warn = message => console.warn(message) } = {}) {
-    Object.assign(this, { provider, cachePath, concurrency, quietMs, maxWaitMs, minIntervalMs, retryMs, maxRetryMs, now, warn });
+    Object.assign(this, { provider, cachePath, persistSharedCopy, concurrency, quietMs, maxWaitMs, minIntervalMs, retryMs, maxRetryMs, now, warn });
     this.cache = new Map(); this.pending = new Map(); this.running = new Set(); this.failures = new Map(); this.lastAttempt = new Map();
     this.warnedFailures = new Set(); this.providerConfigKey = undefined;
     this.revision = 0; this.closed = false; this.saveChain = Promise.resolve(); this.timer = null;
@@ -169,7 +176,15 @@ export class HumanCopyWorker {
   pauseWhile(shouldPause) { this.shouldPause = shouldPause; }
 
   observe(view) {
-    if (this.closed || this.shouldPause()) return view;
+    if (this.closed) return view;
+    // A successful full projection is authoritative about which requests still
+    // exist. Removing their pending entry also fences any late provider result
+    // at the existing fingerprint checks. A failed/stale read proves no removal.
+    if (view.source?.connected === true && !view.source.stale) {
+      const current = new Set((view.humanRequests ?? []).map(request => request.id));
+      for (const id of this.pending.keys()) if (!current.has(id)) this.pending.delete(id);
+    }
+    if (this.shouldPause()) return view;
     this.refreshProviderConfigKey();
     const now = this.now();
     const configured = providerIsAvailable(this.provider);
@@ -178,7 +193,8 @@ export class HumanCopyWorker {
       let input, fingerprint;
       try { input = createHumanCopyInput(request); fingerprint = humanCopyFingerprint(input); }
       catch { return { ...request, humanCopy: { state: 'unavailable' } }; }
-      let entry = this.cache.get(request.id);
+      const sharedEntry = request.sharedHumanCopy?.fingerprint === fingerprint ? request.sharedHumanCopy : null;
+      let entry = request.sharedHumanCopyDisabled ? null : sharedEntry ?? this.cache.get(request.id);
       if (entry) {
         try {
           if (!Array.isArray(entry.copy?.workstreams) || entry.copy.workstreams.some(stream => typeof stream.id !== 'string' || !stream.id)) throw new Error('Invalid cached streams');
@@ -202,10 +218,12 @@ export class HumanCopyWorker {
         this.failures.delete(request.id);
         failure = null;
       }
-      const visibleEntry = explicitlyOff ? null : entry;
+      // Generation can be off on replicas without hiding validated origin copy.
+      const visibleEntry = explicitlyOff && !sharedEntry ? null : entry;
+      const localStreamIds = new Map((request.workstreams ?? []).map(stream => [stream.stableId ?? stream.id, stream.id]));
       return { ...request, humanCopy: {
         state: visibleEntry?.fingerprint === fingerprint ? 'current' : visibleEntry ? 'outdated' : failure || !configured ? 'unavailable' : 'pending',
-        ...(visibleEntry ? { ...visibleEntry.copy, generatedAt: visibleEntry.generatedAt } : {}),
+        ...(visibleEntry ? { ...visibleEntry.copy, workstreams: visibleEntry.copy.workstreams.map(stream => ({ ...stream, id: localStreamIds.get(stream.id) ?? stream.id })), generatedAt: visibleEntry.generatedAt } : {}),
       } };
     });
     this.pump();
@@ -226,13 +244,16 @@ export class HumanCopyWorker {
     }).sort((a, b) => b.updated - a.updated);
     for (const job of ready) {
       if (this.running.size >= this.concurrency) break;
-      this.running.add(job.id); void this.run(job);
+      void this.run(job);
     }
   }
 
   async run(job) {
     if (this.closed || this.shouldPause()) return;
     const configKeyAtStart = this.refreshProviderConfigKey();
+    // Counted from here, so the finally below takes it out on every path: a pause or close seen above starts nothing.
+    // Added before the first await, so pump() sees it at once. The auto-updater reads the count as busy (status().generating).
+    this.running.add(job.id);
     try {
       if (!providerIsAvailable(this.provider)) {
         if (this.pending.get(job.id)?.fingerprint === job.fingerprint) this.pending.delete(job.id);
@@ -247,10 +268,20 @@ export class HumanCopyWorker {
         await appendFile(join(dirname(this.cachePath), 'human-copy-usage.jsonl'), `${JSON.stringify({ at: this.now(), requestId: job.id, fingerprint: job.fingerprint, model: result.model ?? null, usage: result.usage ?? null })}\n`, { mode: 0o600 });
       }
       if (result.error) throw new Error(result.error);
-      const copy = validateHumanCopy(fitGeneratedCopy(result.output ?? result), job.input);
+      let copy;
+      try {
+        copy = validateHumanCopy(fitGeneratedCopy(redactJsonStrings(result.output ?? result)), job.input);
+      } catch (validationError) {
+        validationError.isOutputRejection = true;
+        throw validationError;
+      }
       // A response for an old snapshot never overwrites the newer request.
       if (this.closed || this.refreshProviderConfigKey() !== configKeyAtStart || this.pending.get(job.id)?.fingerprint !== job.fingerprint) return;
       const entry = { fingerprint: job.fingerprint, copy, generatedAt: this.now(), model: result.model ?? null, usage: result.usage ?? null };
+      // Persist the shared result before exposing its local cache. A rejected
+      // durable write is retried through the ordinary failure path.
+      if (this.persistSharedCopy) await this.persistSharedCopy(job.id, { fingerprint: entry.fingerprint, copy: entry.copy, generatedAt: entry.generatedAt });
+      if (this.closed || this.refreshProviderConfigKey() !== configKeyAtStart || this.pending.get(job.id)?.fingerprint !== job.fingerprint) return;
       this.cache.set(job.id, entry); this.pending.delete(job.id); this.failures.delete(job.id); this.revision++;
       if (this.cachePath) {
         await this.save();
@@ -261,12 +292,19 @@ export class HumanCopyWorker {
       const reason = safeFailureReason(error);
       const status = httpStatus(error);
       const previous = this.failures.get(job.id);
-      const attempt = previous?.fingerprint === job.fingerprint ? previous.attempt + 1 : 1;
-      const waitForChange = status !== null && isPermanentClientError(status);
-      const retryAfterMs = RETRYABLE_CLIENT_STATUSES.includes(status)
-        ? Math.min(this.retryMs * 2 ** Math.min(attempt - 1, 20), this.maxRetryMs)
+      const sameFingerprint = previous?.fingerprint === job.fingerprint;
+      const attempt = sameFingerprint ? previous.attempt + 1 : 1;
+      // The model answered, but the answer can't be used: it failed validation, wasn't JSON, or was empty (a small
+      // local model that ran out of tokens). The same input gets the same answer, so these are capped. A body that
+      // isn't JSON at all ('Invalid JSON response') is a transport or proxy problem and keeps the flat retry.
+      const isOutputRejection = Boolean(error?.isOutputRejection) || reason === 'Invalid summary JSON' || reason === 'No answer text';
+      const outputRejectionAttempts = (sameFingerprint ? (previous.outputRejectionAttempts ?? 0) : 0) + (isOutputRejection ? 1 : 0);
+      const waitForChange = (status !== null && isPermanentClientError(status))
+        || (isOutputRejection && outputRejectionAttempts >= MAX_OUTPUT_REJECTION_ATTEMPTS);
+      const retryAfterMs = RETRYABLE_CLIENT_STATUSES.includes(status) || isOutputRejection
+        ? Math.min(this.retryMs * 2 ** Math.min((isOutputRejection ? outputRejectionAttempts : attempt) - 1, 20), this.maxRetryMs)
         : this.retryMs;
-      const failure = { fingerprint: job.fingerprint, at, reason, attempt, waitForChange, retryAfterMs };
+      const failure = { fingerprint: job.fingerprint, at, reason, attempt, outputRejectionAttempts, waitForChange, retryAfterMs };
       this.failures.set(job.id, failure); this.revision++;
       this.warnFailure(reason, waitForChange, retryAfterMs);
       await this.recordFailure(job, failure);

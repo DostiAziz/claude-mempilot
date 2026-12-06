@@ -1,15 +1,25 @@
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
-import { spawn } from 'child_process';
+import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test';
+import * as realChildProcess from 'child_process';
 import { GeminiCliProvider } from '../../../src/services/worker/GeminiCliProvider.js';
+
+const realChildProcessSnapshot = { ...realChildProcess };
+const mockSpawn = mock();
 
 // Mock child_process
 mock.module('child_process', () => ({
-  spawn: mock(),
+  ...realChildProcessSnapshot,
+  spawn: mockSpawn,
 }));
 
+const spawn = mockSpawn;
+
 describe('GeminiCliProvider', () => {
+  afterAll(() => {
+    mock.module('child_process', () => realChildProcessSnapshot);
+  });
+
   beforeEach(() => {
-    // Reset mocks between tests
+    mockSpawn.mockReset();
   });
 
   it('spawns gemini with -p - and -m flags', async () => {

@@ -1,9 +1,10 @@
 
 import path from 'path';
 import { homedir, tmpdir } from 'os';
-import { existsSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, statSync, utimesSync, copyFileSync, realpathSync } from 'fs';
-import { execFileSync, execSync, spawnSync } from 'child_process';
+import { existsSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, statSync, utimesSync, mkdtempSync, renameSync, rmSync, realpathSync } from 'fs';
+import { execFileSync, spawnSync } from 'child_process';
 import { spawnHidden } from '../../shared/spawn.js';
+import { withoutNpmSettingsFromAutoUpdateNpxFlags } from '../../shared/auto-update-install-run.js';
 import { logger } from '../../utils/logger.js';
 import { sanitizeEnv } from '../../supervisor/env-sanitizer.js';
 import { removeOwnedPidFile } from '../../supervisor/shutdown.js';
@@ -11,21 +12,7 @@ import { getSupervisor, validateWorkerPidFile, type ValidateWorkerPidStatus } fr
 import { emitRemapProject, hasSyncLane } from '../sync/remap-outbox.js';
 import { buildWorktreeProjectKey } from '../../utils/project-name.js';
 import { paths } from '../../shared/paths.js';
-import { HOOK_TIMEOUTS, getTimeout } from '../../shared/hook-constants.js';
-
-/** Bound Windows PowerShell Start-Process so a stalled shell cannot hold the spawn lock forever (#3529 Greptile P1). */
-export const WINDOWS_HIDDEN_DAEMON_SPAWN_TIMEOUT_MS = getTimeout(HOOK_TIMEOUTS.POWERSHELL_COMMAND);
-
-/**
- * The Windows launch timeout: WINDOWS_HIDDEN_DAEMON_SPAWN_TIMEOUT_MS, cut to
- * `launchCapMs` (what is left of a caller's hook deadline) when there is one,
- * so a slow PowerShell cannot push a hook past its host timeout.
- */
-export function windowsDaemonLaunchTimeoutMs(launchCapMs?: number): number {
-  return launchCapMs === undefined
-    ? WINDOWS_HIDDEN_DAEMON_SPAWN_TIMEOUT_MS
-    : Math.max(1, Math.min(WINDOWS_HIDDEN_DAEMON_SPAWN_TIMEOUT_MS, launchCapMs));
-}
+import { BUN_NO_AUTO_INSTALL_FLAG } from '../../shared/bun-auto-install.js';
 
 const DATA_DIR = paths.dataDir();
 const PID_FILE = paths.workerPid();
@@ -292,7 +279,7 @@ function classifyCwdForRemap(cwd: string): CwdClassification {
   return { kind: 'worktree', project: buildWorktreeProjectKey(parent, leaf) };
 }
 
-export function runOneTimeCwdRemap(dataDirectory?: string): void {
+export async function runOneTimeCwdRemap(dataDirectory?: string): Promise<void> {
   const effectiveDataDir = dataDirectory ?? DATA_DIR;
   const markerPath = path.join(effectiveDataDir, CWD_REMAP_MARKER_FILENAME);
   const dbPath = path.join(effectiveDataDir, 'claude-mem.db');
@@ -312,7 +299,7 @@ export function runOneTimeCwdRemap(dataDirectory?: string): void {
   logger.warn('SYSTEM', 'Running one-time cwd-based project remap', { dbPath });
 
   try {
-    executeCwdRemap(dbPath, effectiveDataDir, markerPath);
+    await executeCwdRemap(dbPath, effectiveDataDir, markerPath);
   } catch (err: unknown) {
     if (err instanceof Error) {
       logger.error('SYSTEM', 'cwd-remap failed, marker not written (will retry on next startup)', {}, err);
@@ -322,7 +309,7 @@ export function runOneTimeCwdRemap(dataDirectory?: string): void {
   }
 }
 
-function executeCwdRemap(dbPath: string, effectiveDataDir: string, markerPath: string): void {
+async function executeCwdRemap(dbPath: string, effectiveDataDir: string, markerPath: string): Promise<void> {
   const { Database } = require('bun:sqlite') as typeof import('bun:sqlite');
 
   const probe = new Database(dbPath, { readonly: true });
@@ -338,8 +325,19 @@ function executeCwdRemap(dbPath: string, effectiveDataDir: string, markerPath: s
     return;
   }
 
-  const backup = `${dbPath}.bak-cwd-remap-${Date.now()}`;
-  copyFileSync(dbPath, backup);
+  // A live writer can have committed rows only in the WAL. Publish the
+  // standalone snapshot after SQLite has copied and verified those rows.
+  const backup = `${dbPath}.bak-cwd-remap-${Date.now()}-${process.pid}`;
+  const staging = mkdtempSync(path.join(effectiveDataDir, '.cwd-remap-'));
+  try {
+    // Keep the Bun-only snapshot child out of Node clients of ProcessManager.
+    const { runSqliteFileJob } = await import('../backup/sqlite-file-job.js');
+    const snapshot = path.join(staging, 'snapshot.db');
+    await runSqliteFileJob({ kind: 'snapshot', source: dbPath, target: snapshot });
+    renameSync(snapshot, backup);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
   logger.info('SYSTEM', 'DB backed up before cwd-remap', { backup });
 
   const { applySqliteConnectionPragmas } = require('../sqlite/connection.js') as typeof import('../sqlite/connection.js');
@@ -441,7 +439,7 @@ function executeCwdRemap(dbPath: string, effectiveDataDir: string, markerPath: s
 export function daemonWorkingDirectory(): string {
   const dir = paths.dataDir();
   // Created here rather than assumed: a cwd that does not exist makes spawn fail with
-  // ENOENT and Start-Process fail outright, so passing one turns a first run on a fresh
+  // ENOENT and spawn fail outright, so passing one turns a first run on a fresh
   // install into a launch failure. paths.ts resolves DATA_DIR but does not create it --
   // today something else happens to create it first, which is a coupling this must not
   // depend on. mkdir -p is idempotent, so the usual case costs one stat.
@@ -479,24 +477,18 @@ export function pinDaemonWorkingDirectory(
   return null;
 }
 
-export function buildWindowsDaemonStartCommand(
-  runtimePath: string,
-  scriptPath: string,
-  workingDirectory: string = daemonWorkingDirectory()
-): string {
-  const psSingleQuote = (value: string) => value.replace(/'/g, "''");
-  // Windows PowerShell 5.1 joins -ArgumentList elements with spaces WITHOUT
-  // quoting them when it builds the child's native command line, so a script
-  // path under a spaced %USERPROFILE% splits into multiple argv entries and
-  // bun exits instantly with "Module not found" (#3195). Embedding literal
-  // double quotes inside the single-quoted PS string keeps the path a single
-  // argument. -FilePath is safe as-is: it is a single-string parameter and
-  // never goes through that join.
-  return `Start-Process -FilePath '${psSingleQuote(runtimePath)}' -ArgumentList @('"${psSingleQuote(scriptPath)}"','--daemon') -WorkingDirectory '${psSingleQuote(workingDirectory)}' -WindowStyle Hidden`;
-}
-
 export const WORKER_BOOT_PROBE_TIMEOUT_MS = 5000;
 const WORKER_BOOT_PROBE_MAX_LINES = 8;
+
+// The bind must happen within this window. server.listen() is the first ref'd
+// handle in the boot path, so a stall before it lets the event loop empty and
+// the process exit 0 with no trace. A ref'd watchdog (worker-service.ts start)
+// holds the loop open and exits loudly if the bind never lands. 60s clears the
+// slowest healthy Windows cold boot with margin (the spawner's own readiness
+// wait is 30s). It lives here, not in worker-service.ts, so the auto-updater's
+// startup ceiling (auto-update-deadlines.ts) can count it without importing
+// the worker.
+export const WORKER_BOOT_BIND_DEADLINE_MS = 60_000;
 
 /**
  * Did the probe "time out" too early for that timeout to be real?
@@ -522,8 +514,8 @@ export function shouldRetryWorkerBootProbe(
  * Re-run the worker bundle in the foreground to recover the stderr spawnDaemon
  * threw away.
  *
- * The daemon is detached with its stdio discarded (Start-Process -WindowStyle
- * Hidden on Windows, stdio:'ignore' elsewhere), so a bundle that dies during
+ * The daemon is detached with its stdio discarded (stdio:'ignore' on every
+ * platform), so a bundle that dies during
  * module resolution — a truncated `bun install` in the plugin cache, a pruned
  * dependency — leaves the caller with nothing but "worker exited", and the
  * operator is left guessing between Bun, the bundle and the port. Running the
@@ -548,7 +540,8 @@ export function probeWorkerBootFailure(
   const runProbe = (): { result: ReturnType<typeof spawnSync>; elapsedMs: number } | undefined => {
     const startedAt = Date.now();
     try {
-      const result = spawnSync(runtimePath, [scriptPath, 'status'], {
+      // Same auto-install setting as the daemon it stands in for (#5601).
+      const result = spawnSync(runtimePath, [BUN_NO_AUTO_INSTALL_FLAG, scriptPath, 'status'], {
         encoding: 'utf-8',
         timeout: timeoutMs,
         windowsHide: true,
@@ -590,33 +583,150 @@ export function probeWorkerBootFailure(
   return output.split(/\r?\n/).slice(0, WORKER_BOOT_PROBE_MAX_LINES).join('\n');
 }
 
-/** Absolute powershell.exe when SystemRoot is set; otherwise PATH lookup. */
-export function resolveWindowsPowerShellPath(
-  env: NodeJS.ProcessEnv = process.env
-): string {
-  const systemRoot = env.SystemRoot || env.SYSTEMROOT;
-  if (systemRoot) {
-    return `${systemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
-  }
-  return 'powershell.exe';
+const SETSID_PATH = '/usr/bin/setsid';
+const SYSTEMD_RUN_PATH = '/usr/bin/systemd-run';
+const OWN_CGROUP_PATH = '/proc/self/cgroup';
+
+/**
+ * #6686: whether a /proc/<pid>/cgroup listing places the process in a
+ * transient scope of the user's systemd manager (under user@<uid>.service).
+ * Agent hosts such as T3 Code start each session in one and stop it when the
+ * session ends, which SIGTERMs every process still in it.
+ */
+export function isUserManagerScope(cgroupListing: string): boolean {
+  return /^0::\/.*\/user@\d+\.service\/.*\.scope$/m.test(cgroupListing);
 }
 
 /**
- * Argv for launching a hidden worker daemon via Start-Process.
- * -WindowStyle Hidden on powershell.exe itself plus Start-Process
- * -WindowStyle Hidden inside the encoded script (#3521). Never use
- * Node `detached: true` for this on Windows — that allocates a console.
+ * Whether `systemd-run --user` can reach the user manager: it connects over
+ * the bus socket in XDG_RUNTIME_DIR. Without that socket it exits before
+ * starting the daemon, and with stderr ignored nothing would say why.
  */
-export function buildWindowsHiddenDaemonPowerShellArgs(
+export function isUserBusReachable(env: NodeJS.ProcessEnv): boolean {
+  const runtimeDir = env.XDG_RUNTIME_DIR;
+  return runtimeDir ? existsSync(path.join(runtimeDir, 'bus')) : false;
+}
+
+/**
+ * Whether this process runs in such a scope and `systemd-run --user` can
+ * reach the manager to start the daemon in a scope of its own.
+ */
+function isCallerInUserManagerScope(env: NodeJS.ProcessEnv): boolean {
+  return isUserBusReachable(env)
+    && existsSync(SYSTEMD_RUN_PATH)
+    && existsSync(OWN_CGROUP_PATH)
+    && isUserManagerScope(readFileSync(OWN_CGROUP_PATH, 'utf-8'));
+}
+
+// The trial scope launch below took 5-10 ms (20 runs, Ubuntu 24.04, systemd
+// 255). A stalled user manager would otherwise hold systemd-run for sd-bus's
+// 25 s default call timeout. 2 s is 200x the slowest measured run and keeps the
+// worst case well inside the spawner's 30 s readiness wait.
+export const SYSTEMD_RUN_PROBE_TIMEOUT_MS = 2000;
+
+/**
+ * Whether `systemd-run --user --scope` actually starts a process here.
+ *
+ * The bus socket can exist while systemd-run still fails: a manager that
+ * refuses transient units, a stale socket, a D-Bus policy denial. The real
+ * launch is detached with stderr discarded, so that failure would leave no
+ * worker and no log line, on every worker start. This runs the same scope
+ * launch with `<runtime> --version`, where the exit status and stderr can be
+ * read. Any failure is logged and the caller uses the plain launch instead.
+ */
+export function canStartProcessInOwnUserScope(
+  runtimePath: string,
+  env: NodeJS.ProcessEnv,
+  systemdRunPath: string = SYSTEMD_RUN_PATH,
+  timeoutMs: number = SYSTEMD_RUN_PROBE_TIMEOUT_MS
+): boolean {
+  const probeCommand = [systemdRunPath, '--user', '--scope', '--collect', '--quiet', '--', runtimePath, '--version'];
+  let result: ReturnType<typeof spawnSync>;
+  try {
+    result = spawnSync(probeCommand[0], probeCommand.slice(1), { encoding: 'utf-8', timeout: timeoutMs, env });
+  } catch (error: unknown) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    logger.warn('SYSTEM', 'systemd-run could not be launched; starting the worker without its own systemd scope', { systemdRunPath }, err);
+    return false;
+  }
+
+  if (result.error === undefined && result.status === 0) return true;
+
+  logger.warn('SYSTEM', 'systemd-run could not start a scope; starting the worker without its own systemd scope', {
+    systemdRunPath,
+    exitStatus: result.status,
+    signal: result.signal,
+    error: result.error?.message,
+    timeoutMs,
+    stderr: String(result.stderr ?? '').trim()
+  });
+  return false;
+}
+
+export interface DetachedWorkerDaemonSpawn {
+  command: string;
+  args: string[];
+  options: {
+    detached: true;
+    stdio: 'ignore';
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+  };
+}
+
+/**
+ * Argv and options for the detached worker daemon.
+ *
+ * The launch is a plain CreateProcess spawn on every platform: no shell, no
+ * PowerShell and no base64 command line. The Windows arm used to go through
+ * `powershell -EncodedCommand Start-Process`, whose native command line is the
+ * fingerprint of a fileless-malware dropper; behaviour-blocking AVs killed the
+ * launching node.exe and the worker never started (#3831, #5240).
+ *
+ * `detached: true` is required on Windows too so the daemon outlives the hook,
+ * MCP server or CLI that started it; spawnHidden adds `windowsHide: true`, so
+ * the child gets no console window. `setsid` is POSIX-only — dropping it would
+ * let the daemon keep the caller's process group and receive its terminal's
+ * signals.
+ *
+ * setsid does not move the daemon out of the caller's cgroup. When the caller
+ * runs in a transient scope of the user's systemd manager, the daemon is
+ * started in a scope of its own (`systemd-run --user --scope`, which execs it
+ * in place), so stopping the session's scope does not stop the shared worker
+ * (#6686). `--collect` unloads that scope even when it ends failed (a killed
+ * worker), so respawns leave no units behind. A trial scope launch decides it
+ * first (canStartProcessInOwnUserScope): when systemd-run fails, the failure
+ * is logged and the daemon gets the plain launch.
+ *
+ * Bun's auto-install is off (BUN_NO_AUTO_INSTALL_FLAG): from a plugin root
+ * without node_modules it resolves sharp to its wasm32 build, whose first
+ * decode freezes the daemon for good (#5601).
+ */
+export function buildDetachedWorkerDaemonSpawn(
   runtimePath: string,
   scriptPath: string,
-  workingDirectory: string = daemonWorkingDirectory()
-): string[] {
-  const encodedCommand = Buffer.from(
-    buildWindowsDaemonStartCommand(runtimePath, scriptPath, workingDirectory),
-    'utf16le'
-  ).toString('base64');
-  return ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encodedCommand];
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+  setsidAvailable: boolean = existsSync(SETSID_PATH),
+  callerInUserManagerScope: boolean = platform === 'linux'
+    && isCallerInUserManagerScope(env)
+    && canStartProcessInOwnUserScope(runtimePath, env)
+): DetachedWorkerDaemonSpawn {
+  const useSetsid = platform !== 'win32' && setsidAvailable;
+  const runtimeArgs = [BUN_NO_AUTO_INSTALL_FLAG, scriptPath, '--daemon'];
+  const launch = platform === 'linux' && callerInUserManagerScope
+    ? [SYSTEMD_RUN_PATH, '--user', '--scope', '--collect', '--', runtimePath, ...runtimeArgs]
+    : [runtimePath, ...runtimeArgs];
+  return {
+    command: useSetsid ? SETSID_PATH : launch[0],
+    args: useSetsid ? launch : launch.slice(1),
+    options: {
+      detached: true,
+      stdio: 'ignore',
+      cwd: daemonWorkingDirectory(),
+      env
+    }
+  };
 }
 
 // Why the last daemon launch returned undefined, so callers can show the user
@@ -631,80 +741,29 @@ export function getLastWorkerDaemonLaunchError(): string | undefined {
  * Spawn the worker as a background daemon without a visible console, with its
  * cwd pinned to claude-mem's data dir (daemonWorkingDirectory, #3706).
  *
- * Windows: Start-Process -WindowStyle Hidden via powershell argv (sync,
- * bounded by WINDOWS_HIDDEN_DAEMON_SPAWN_TIMEOUT_MS, or by `launchCapMs` when
- * the caller is spending a hook deadline). Returns 0 as a success sentinel
- * (Start-Process does not yield the child pid), so callers must treat only
- * `> 0` as a real pid.
- *
- * POSIX: setsid/detached spawnHidden; returns the child pid.
- *
- * Returns undefined when the launch itself failed. Used by spawnDaemon
- * (CLI/MCP) and both hook lazy-spawn paths in worker-utils.ts.
+ * Every platform uses detached spawnHidden, so the daemon survives the
+ * launcher and returns its real pid. Returns undefined when the launch itself
+ * failed. Used by spawnDaemon (CLI/MCP) and both hook lazy-spawn paths in
+ * worker-utils.ts.
  */
 export function spawnDetachedWorkerDaemon(
   runtimePath: string,
   scriptPath: string,
   env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform = process.platform,
-  launchCapMs?: number
+  platform: NodeJS.Platform = process.platform
 ): number | undefined {
   lastWorkerDaemonLaunchError = undefined;
-  if (platform === 'win32') {
-    const powershell = resolveWindowsPowerShellPath(env);
-    const args = buildWindowsHiddenDaemonPowerShellArgs(runtimePath, scriptPath);
-    const launchTimeoutMs = windowsDaemonLaunchTimeoutMs(launchCapMs);
-    try {
-      // argv spawnSync — never `execSync('powershell ...')` shell string.
-      // A shell-string launch can allocate a console before windowsHide
-      // applies; argv + -WindowStyle Hidden keeps the flash off (#3521).
-      const result = spawnSync(powershell, args, {
-        stdio: 'ignore',
-        windowsHide: true,
-        env,
-        timeout: launchTimeoutMs,
-        killSignal: 'SIGTERM',
-      });
-      if (result.error) {
-        throw result.error;
-      }
-      if (result.signal) {
-        throw new Error(
-          `powershell Start-Process killed by signal=${result.signal}` +
-            ` after ${launchTimeoutMs}ms`
-        );
-      }
-      if (result.status !== 0) {
-        throw new Error(`powershell Start-Process exited ${result.status ?? 'null'}`);
-      }
-      return 0;
-    } catch (error: unknown) {
-      const err = error instanceof Error ? error : new Error(String(error));
-      lastWorkerDaemonLaunchError = `${powershell} could not launch the worker: ${err.message}`;
-      logger.error(
-        'SYSTEM',
-        'Failed to spawn worker daemon on Windows',
-        { runtimePath, powershell },
-        err
-      );
-      return undefined;
-    }
+  const plan = buildDetachedWorkerDaemonSpawn(runtimePath, scriptPath, env, platform);
+
+  let child: ReturnType<typeof spawnHidden>;
+  try {
+    child = spawnHidden(plan.command, plan.args, plan.options);
+  } catch (error: unknown) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    lastWorkerDaemonLaunchError = `${plan.command} could not launch the worker: ${err.message}`;
+    logger.error('SYSTEM', 'Failed to spawn worker daemon', { runtimePath, command: plan.command }, err);
+    return undefined;
   }
-
-  const setsidPath = '/usr/bin/setsid';
-  const useSetsid = existsSync(setsidPath);
-
-  const execPath = useSetsid ? setsidPath : runtimePath;
-  const args = useSetsid
-    ? [runtimePath, scriptPath, '--daemon']
-    : [scriptPath, '--daemon'];
-
-  const child = spawnHidden(execPath, args, {
-    detached: true,
-    stdio: 'ignore',
-    cwd: daemonWorkingDirectory(),
-    env
-  });
 
   // Node reports a bad runtime path (dangling shim, missing binary) as an
   // asynchronous 'error' event, not a synchronous throw. Without this listener
@@ -712,11 +771,12 @@ export function spawnDetachedWorkerDaemon(
   // Degrade to the Bun-not-found log; the caller sees the failure through the
   // worker never binding its port.
   child.on('error', (error: Error) => {
-    logger.error('SYSTEM', BUN_NOT_FOUND_MESSAGE, { runtimePath, execPath }, error);
+    lastWorkerDaemonLaunchError = `${plan.command} could not launch the worker: ${error.message}`;
+    logger.error('SYSTEM', BUN_NOT_FOUND_MESSAGE, { runtimePath, command: plan.command }, error);
   });
 
   if (child.pid === undefined) {
-    lastWorkerDaemonLaunchError = `could not launch ${execPath}`;
+    lastWorkerDaemonLaunchError ??= `could not launch ${plan.command}`;
     return undefined;
   }
 
@@ -731,11 +791,12 @@ export function spawnDaemon(
 ): number | undefined {
   getSupervisor().assertCanSpawn('worker daemon');
 
-  const env = sanitizeEnv({
+  // The worker an auto-update's installer starts does not keep the npm package and yes settings npx set from the auto-updater's flags.
+  const env = withoutNpmSettingsFromAutoUpdateNpxFlags(sanitizeEnv({
     ...process.env,
     CLAUDE_MEM_WORKER_PORT: String(port),
     ...extraEnv
-  });
+  }));
 
   const runtimePath = resolveWorkerRuntimePath();
   if (!runtimePath) {

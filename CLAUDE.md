@@ -1,5 +1,10 @@
 # Mempilot: AI Development Instructions
 
+@AGENTS.md
+
+Before changing capture, retries, or recovery, follow the canonical
+[observer lifecycle contract](docs/architecture/observer-lifecycle.md).
+
 Mempilot is a fork of [thedotmack/claude-mem](https://github.com/thedotmack/claude-mem) — a Claude Code plugin providing persistent memory across sessions. It captures tool usage, compresses observations, and injects relevant context into future sessions. This fork adds Ollama / generic-CLI providers, Antigravity CLI (`agy`) support, and scenario-based provider routing with automatic runtime fallback.
 
 ## Build & Test

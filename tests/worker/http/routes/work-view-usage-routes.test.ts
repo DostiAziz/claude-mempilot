@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { Server } from 'node:http';
 import { WorkViewRoutes } from '../../../../src/services/worker/http/routes/WorkViewRoutes.js';
 import { __resetTelemetryForTests } from '../../../../src/services/telemetry/telemetry.js';
+import { getOrCreateAnonymousDistinctId, getOrCreateInstallId } from '../../../../src/services/telemetry/consent.js';
 import { postHogCaptureCalls } from '../../../preload';
 
 // The viewer reports which page it opened on and which page it switched to; the worker counts that through its
@@ -59,15 +60,19 @@ const report = (body: unknown, headers: Record<string, string> = { 'Content-Type
 const captured = () => postHogCaptureCalls.map(call => ({ event: call.event, properties: call.properties as Record<string, unknown> }));
 
 describe('My Work usage telemetry', () => {
-  it('counts the viewer opening on a page: profile-less, keyed to the install id, carrying only the page id', async () => {
+  it('counts the viewer opening on a page: profile-less, not the install person, tagged local', async () => {
     expect((await report({ event: 'opened', view: 'work' })).status).toBe(204);
     expect(captured()).toHaveLength(1);
     const [opened] = captured();
     expect(opened.event).toBe('work_view_opened');
     expect(opened.properties.view).toBe('work');
+    expect(opened.properties.viewer_host).toBe('local');
+    expect(opened.properties.hostname).toBe('127.0.0.1');
     expect(opened.properties.previous_view).toBeUndefined();
     expect(opened.properties.$process_person_profile).toBe(false);
-    expect(typeof postHogCaptureCalls[0].distinctId).toBe('string');
+    expect(opened.properties.$set).toBeUndefined();
+    expect(postHogCaptureCalls[0].distinctId).toBe(getOrCreateAnonymousDistinctId());
+    expect(postHogCaptureCalls[0].distinctId).not.toBe(getOrCreateInstallId());
   });
 
   it('counts a switch together with the page it left', async () => {
@@ -86,10 +91,32 @@ describe('My Work usage telemetry', () => {
     expect(captured()).toHaveLength(0);
   });
 
+  it('counts the hosted offer\'s plans click after setup, with only the kept Cloud Sync plan', async () => {
+    // No installer setup session exists here (setup-session.json is absent), as after the installer has exited.
+    expect((await report({ event: 'view_hosted_plans', cloudSyncOffer: 'cloud_sync_monthly' })).status).toBe(204);
+    expect((await report({ event: 'view_hosted_plans' })).status).toBe(204);
+    const [withPlan, plain] = captured();
+    expect(withPlan.event).toBe('work_view_hosted_plans_viewed');
+    expect(withPlan.properties.cloud_sync_offer).toBe('cloud_sync_monthly');
+    expect(withPlan.properties.viewer_host).toBe('local');
+    expect(withPlan.properties.$process_person_profile).toBe(false);
+    expect(plain.event).toBe('work_view_hosted_plans_viewed');
+    expect(plain.properties.cloud_sync_offer).toBeUndefined();
+    expect(captured()).toHaveLength(2);
+  });
+
+  it('refuses a plans click with an unknown plan or any extra field', async () => {
+    expect((await report({ event: 'view_hosted_plans', cloudSyncOffer: 'lifetime' })).status).toBe(400);
+    expect((await report({ event: 'view_hosted_plans', setup_flow_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' })).status).toBe(400);
+    expect((await report({ event: 'view_hosted_plans', price: '$20' })).status).toBe(400);
+    expect(captured()).toHaveLength(0);
+  });
+
   it('sends nothing with telemetry off, and still answers the page', async () => {
     process.env.CLAUDE_MEM_TELEMETRY = '0';
     __resetTelemetryForTests();
     expect((await report({ event: 'opened', view: 'rules' })).status).toBe(204);
+    expect((await report({ event: 'view_hosted_plans', cloudSyncOffer: 'cloud_sync_annual' })).status).toBe(204);
     expect(captured()).toHaveLength(0);
   });
 });

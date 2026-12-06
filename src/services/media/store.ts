@@ -3,8 +3,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { MEDIA_LIMITS, MediaError, validateMediaProvenance, type MediaAttachmentRef, type MediaErrorCode, type MediaProvenance } from '../../shared/media-contract.js';
-import { convertMedia, type ConvertedMedia } from './converter.js';
+import { convertMedia, LOCAL_ADMISSION_WAIT_MS, LOCAL_CONVERSION_DEADLINE_MS, type ConvertedMedia } from './converter.js';
 import { assertNoSymlinks, readContainedFile } from './files.js';
+import { SQLITE_BUSY_TIMEOUT_MS } from '../sqlite/connection.js';
 import { queueCleanupForDeletedEvent } from '../sqlite/media.js';
 import { logger } from '../../utils/logger.js';
 
@@ -12,6 +13,19 @@ export type MediaVariantName = 'viewer' | 'llm';
 export const MEDIA_CLEANUP_MAX_ATTEMPTS = 8;
 const CLEANUP_RETRY_BASE_MS = 30_000;
 const CLEANUP_RETRY_MAX_DELAY_MS = 60 * 60 * 1000;
+// Bounds the synchronous rmSync work one cleanup job does per reconcile() pass,
+// which runs on the worker's thread at start and every 30 s; the rest waits for
+// the next pass. 128 is the per-pass value main used since #4341, not a measurement.
+const MAX_TEMP_CLEANUPS_PER_JOB = 128;
+/**
+ * How long a 'converting' row is protected from reconcile(), which fails rows
+ * whose lease has passed (a worker that died mid-conversion). It must outlast a
+ * live capture: the converter's admission wait and deadline, plus two SQLite
+ * busy waits (the claim and the commit transactions can each wait up to
+ * SQLITE_BUSY_TIMEOUT_MS for the write lock). A longer lease only delays the
+ * cleanup of a conversion a crash abandoned.
+ */
+const CONVERSION_LEASE_MS = LOCAL_ADMISSION_WAIT_MS + LOCAL_CONVERSION_DEADLINE_MS + 2 * SQLITE_BUSY_TIMEOUT_MS;
 export function assertMediaId(value: unknown): string {
   if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)) throw new MediaError('invalid_manifest');
   return value;
@@ -54,16 +68,21 @@ export function mediaEventKey(platform: MediaProvenance['platform'], identity: M
 
 /** Owns files and asset references, with no generator/retry responsibilities. */
 export class MediaStore {
-  readonly root: string;
+  private storageRoot: string;
+  get root(): string { return this.storageRoot; }
   constructor(readonly db: Database, dataDir: string, private readonly converter = convertMedia) {
-    this.root = resolve(dataDir, 'media-v1');
+    this.storageRoot = resolve(dataDir, 'media-v1');
+  }
+  private pinRoot(): void {
+    if (lstatSync(this.root).isSymbolicLink()) throw new MediaError('storage_unavailable');
+    // The configured data directory may itself live through a symlink (for
+    // example, on another drive). Pin that physical boundary while retaining
+    // the ban on media-v1 itself and every path beneath it being symlinks.
+    this.storageRoot = realpathSync(this.root);
   }
   private prepareRoot(): void {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
-    if (lstatSync(this.root).isSymbolicLink()) throw new MediaError('storage_unavailable');
-    // Pin the physical configured storage boundary, then reject all symlinks
-    // below it. No arbitrary route path is ever used for storage access.
-    if (realpathSync(this.root) !== this.root) throw new MediaError('storage_unavailable');
+    this.pinRoot();
     const temporary = join(this.root, '.tmp');
     mkdirSync(temporary, { recursive: true, mode: 0o700 });
     assertNoSymlinks(this.root, temporary);
@@ -98,6 +117,7 @@ export class MediaStore {
     const metadata = this.getMetadata(id)[variant];
     if (!metadata) throw new MediaError('media_not_ready');
     try {
+      this.pinRoot();
       const bytes = readContainedFile(this.root, join(this.root, id, variant + '.webp'), variant === 'viewer' ? MEDIA_LIMITS.maxCanonicalBytes : MEDIA_LIMITS.maxDerivativeBytes);
       if (bytes.length !== metadata.byteLength || createHash('sha256').update(bytes).digest('hex') !== metadata.sha256) throw new MediaError('checksum_mismatch');
       return bytes;
@@ -135,13 +155,13 @@ export class MediaStore {
         const id = randomUUID();
         const provenance = validateMediaProvenance({ ...input.provenance, attachment_id:id });
         this.db.prepare(`INSERT INTO media_attachments(id,replay_key,provenance,recipe,state,lease_until,created_at) VALUES(?,?,?,?,'converting',?,?)`)
-          .run(id,key,JSON.stringify(provenance),provenance.recipe,now+30_000,now);
+          .run(id,key,JSON.stringify(provenance),provenance.recipe,now+CONVERSION_LEASE_MS,now);
         row = this.row(id);
       } else if (row.state === 'deleted') throw new MediaError('media_not_found');
       else if (row.state === 'converting') throw new MediaError('conversion_busy');
       else if (row.state === 'failed') {
         if (this.db.prepare('SELECT 1 FROM media_cleanup_jobs WHERE attachment_id=?').get(row.id)) throw new MediaError('media_not_ready');
-        this.db.prepare(`UPDATE media_attachments SET state='converting',failure_code=NULL,lease_until=? WHERE id=?`).run(now+30_000,row.id);
+        this.db.prepare(`UPDATE media_attachments SET state='converting',failure_code=NULL,lease_until=? WHERE id=?`).run(now+CONVERSION_LEASE_MS,row.id);
       }
       this.db.prepare('INSERT OR IGNORE INTO media_event_refs(event_key,attachment_id,label) VALUES(?,?,?)').run(eventKey,row.id,input.label);
       return {id:row.id,ready:row.state==='ready'};
@@ -296,13 +316,16 @@ export class MediaStore {
         assertMediaId(job.directory);
         const target = join(this.root,job.directory);
         if (existsSync(target)) { assertNoSymlinks(this.root,target); rmSync(target,{recursive:true,force:true}); }
-        for (const name of readdirSync(join(this.root,'.tmp')).slice(0,128)) {
-          if (name.startsWith(job.attachment_id+'-')) {
-            const temp = join(this.root,'.tmp',name);
-            assertNoSymlinks(this.root,temp); rmSync(temp,{recursive:true,force:true});
-          }
+        // Limit this attachment's work, not the unrelated entries preceding
+        // it. Retain the durable job until every staged directory is removed.
+        const temporaryNames = readdirSync(join(this.root,'.tmp')).filter(name => name.startsWith(job.attachment_id+'-'));
+        for (const name of temporaryNames.slice(0,MAX_TEMP_CLEANUPS_PER_JOB)) {
+          const temp = join(this.root,'.tmp',name);
+          assertNoSymlinks(this.root,temp); rmSync(temp,{recursive:true,force:true});
         }
-        this.db.prepare('DELETE FROM media_cleanup_jobs WHERE attachment_id=?').run(job.attachment_id);
+        if (temporaryNames.length <= MAX_TEMP_CLEANUPS_PER_JOB) {
+          this.db.prepare('DELETE FROM media_cleanup_jobs WHERE attachment_id=?').run(job.attachment_id);
+        }
       } catch (error) {
         this.recordCleanupFailure(job, now, error instanceof MediaError ? error.code : 'storage_unavailable');
       }

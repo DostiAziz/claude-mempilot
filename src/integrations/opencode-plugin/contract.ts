@@ -22,6 +22,7 @@
  * | concern              | V1 hook name                         | V2 registration                               |
  * |----------------------|--------------------------------------|-----------------------------------------------|
  * | tool capture         | `tool.execute.after`                 | `ctx.tool.hook("execute.after")`              |
+ * | pre-validation trace | — (no V1 equivalent)                 | `ctx.tool.hook("execute.before")`             |
  * | user prompt          | `chat.message` (role === "user")     | `ctx.session.hook("prompt")`                  |
  * | memory injection     | `experimental.chat.system.transform` | `ctx.session.hook("context")`                 |
  * | compaction           | `experimental.session.compacting`    | `ctx.session.hook("compaction")` drops the    |
@@ -33,8 +34,7 @@
  *
  * The V2 bus is `ctx.event.subscribe()`; see REAL_OPENCODE_V2_EVENT_TYPES.
  *
- * V1 hook names (authoritative source: plans/08-opencode-integration.md "Fix
- * sequence" step 1, cross-checked against OpenCode's documented plugin API):
+ * V1 hook names (from OpenCode's documented plugin API):
  *
  *   - `tool.execute.after`            (input, output) — fires after every tool run
  *   - `chat.message`                  ({}, output)    — fires on each chat message
@@ -64,10 +64,15 @@ export const REAL_OPENCODE_EVENT_TYPES = [
 export type RealOpenCodeEventType = (typeof REAL_OPENCODE_EVENT_TYPES)[number];
 
 /**
- * The V2 bus event types the V2 adapter reacts to, as `@opencode/schema`
- * 2.0.22 names them. V2 events are `{ type, data, location }` envelopes, and
- * V2 has no `session.idle`: a finished turn is `session.execution.succeeded`,
- * and the last `session.text.ended` before it carries the reply.
+ * The V2 bus event types the V2 adapter reacts to, verified against the 2.0 GA
+ * schema and the real compaction flow (anomalyco/opencode v2.0.32:
+ * `packages/core/src/session/compaction.ts` publishes
+ * `SessionEvent.Compaction.Ended` on success). V2 events are
+ * `{ type, data, location }` envelopes, and V2 has no `session.idle`:
+ * a finished turn is `session.execution.succeeded`, a finished compaction is
+ * `session.compaction.ended`, and the last `session.text.ended` before it
+ * carries the reply. (The schema also defines an ephemeral `session.compacted`,
+ * but the compaction flow does not publish it as of 2.0.32.)
  */
 export const REAL_OPENCODE_V2_EVENT_TYPES = [
   "session.text.ended",
@@ -93,6 +98,7 @@ export const REGISTERED_OPENCODE_HOOKS = [
  * namespaced, so these are not bare hook names.
  */
 export const REGISTERED_OPENCODE_V2_HOOKS = [
+  { domain: "tool", hook: "execute.before" },
   { domain: "tool", hook: "execute.after" },
   { domain: "session", hook: "prompt" },
   { domain: "session", hook: "context" },

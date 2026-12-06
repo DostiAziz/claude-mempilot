@@ -1,10 +1,10 @@
 {
   "name": "mempilot",
-  "version": "16.0.0",
-  "description": "Memory compression system for Claude Code - persist context across sessions",
+  "version": "17.2.4",
+  "description": "Persistent memory for AI coding agents: the next session starts where the last one left off. Works with Claude Code, Codex, Cursor, OpenCode and more.",
   "author": {
     "name": "Alex Newman",
-    "email": "alex@alexnewman.com"
+    "url": "https://github.com/thedotmack"
   },
   "homepage": "https://github.com/thedotmack/claude-mem#readme",
   "repository": "https://github.com/thedotmack/claude-mem",
@@ -22,10 +22,25 @@
     "typescript",
     "nodejs"
   ],
+  "skills": "./plugin/skills/",
+  "mcpServers": "./plugin/.mcp.json",
+  "hooks": "./plugin/hooks/codex-no-bundled-hooks.json",
   "interface": {
-    "displayName": "Claude-Mem",
-    "icon": "assets/icon.png",
+    "displayName": "claude-mem",
+    "shortDescription": "Persistent memory: the next session starts where the last one left off.",
+    "longDescription": "While you work, an observer watches what Codex reads, edits and runs, and writes short notes called observations. The next session starts with a compact index of the ones that matter, so you stop re-explaining the codebase and re-discovering decisions.",
     "developerName": "Alex Newman",
-    "websiteURL": "https://github.com/thedotmack/claude-mem"
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/thedotmack/claude-mem",
+    "defaultPrompt": [
+      "Find what I already learned about this codebase before I start a new task.",
+      "Show recent observations related to the files I am editing right now.",
+      "Summarize the last session and inject the most relevant context into this one."
+    ],
+    "brandColor": "#1F6FEB"
   }
 }

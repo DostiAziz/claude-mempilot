@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import express from 'express';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
@@ -9,6 +10,7 @@ import { isReportedReadyForCheck, WorkViewRoutes } from '../../../../src/service
 import { contentFingerprint } from '../../../../src/services/work-view/review-store.js';
 import { reduceWorkState } from '../../../../src/services/work-view/data-source.mjs';
 import { HumanCopyWorker } from '../../../../src/services/work-view/human-copy-worker.mjs';
+import { boundedDurationMs } from '../../../../src/services/work-view/WorkViewReadProtocol.js';
 
 let directory: string;
 let source: Database;
@@ -25,11 +27,12 @@ function append(fields: Record<string, unknown>) {
     .run(nextId++, 'example-project', 'example-work', JSON.stringify(fields), Date.now());
 }
 
-async function start(humanCopy: HumanCopyWorker | null = null) {
-  routes = new WorkViewRoutes({ databasePath, reviewPath, pollIntervalMs: 20, humanCopy, ledgerDir: null, setupStatePath: join(directory, 'setup-state.json') });
+async function start(humanCopy: HumanCopyWorker | null = null, ledgerDir: string | null = null) {
+  routes = new WorkViewRoutes({ databasePath, reviewPath, pollIntervalMs: 20, humanCopy, ledgerDir, autoRefresh: null, setupStatePath: join(directory, 'setup-state.json') });
   const app = express();
   app.use(express.json());
   routes.setupRoutes(app);
+  app.get('/probe', (_req, res) => { res.json({ ok: true }); }); // Touches no database: answers only if the event loop is free.
   await new Promise<void>(resolve => { server = app.listen(0, '127.0.0.1', resolve); });
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('No test port');
@@ -105,6 +108,196 @@ function seedLinkedEvidence(promptText = 'Build a local work viewer') {
 }
 
 describe('local work view', () => {
+  /** A database in rollback-journal mode, where another connection's lock really blocks a reader (WAL readers never wait). */
+  async function restartOnLockableDatabase() {
+    await stop();
+    source.close();
+    databasePath = join(directory, 'lockable.db');
+    source = new Database(databasePath);
+    source.exec('CREATE TABLE work_state_entries (id INTEGER PRIMARY KEY, project TEXT, list_name TEXT, fields TEXT, created_at_epoch INTEGER)');
+    nextId = 1;
+    append({ task: 'Build the local viewer', status: 'done', request_id: 'viewer-request', human_request: 'Build a local work viewer' });
+    await start();
+    await snapshot(); // Starts the worker, so the next read reaches a lock at once rather than while it loads.
+    return new Database(databasePath);
+  }
+
+  it('answers another request while a real read is held open in the worker thread', async () => {
+    const lock = await restartOnLockableDatabase();
+    (routes as any).source.read = () => { throw new Error('snapshot read ran on the HTTP thread'); };
+    lock.exec('BEGIN EXCLUSIVE');
+    try {
+      let readFinished = false;
+      const held = snapshot().then(view => { readFinished = true; return view; });
+      await Bun.sleep(100);
+      expect((await fetch(`${origin}/probe`, { signal: AbortSignal.timeout(1000) })).status).toBe(200);
+      expect(readFinished).toBe(false);
+      lock.exec('ROLLBACK');
+      const view = await held;
+      expect(view.source.connected).toBe(true);
+      expect(view.humanRequests).toHaveLength(1);
+      const diagnostic = (routes as any).sourceReader.getDiagnostics().lastRead;
+      expect(diagnostic.purpose).toBe('http');
+      expect(diagnostic.readMs).toBeGreaterThan(50);
+      expect(diagnostic.roundTripMs).toBeGreaterThanOrEqual(diagnostic.readMs);
+    } finally {
+      if (lock.inTransaction) lock.exec('ROLLBACK');
+      lock.close();
+    }
+  });
+
+  it('reports bounded numeric diagnostics without reading or retaining source content', async () => {
+    const before = await fetch(`${origin}/api/work-view/diagnostics`);
+    expect(before.headers.get('cache-control')).toBe('no-store');
+    expect((await before.json()).reader.completedReads).toBe(0);
+    const response = await fetch(`${origin}/api/work-view`);
+    const body = await response.text();
+    const statsResponse = await fetch(`${origin}/api/work-view/diagnostics`);
+    const diagnostic = await statsResponse.json();
+    expect(Object.keys(diagnostic).sort()).toEqual(['reader', 'response', 'snapshot']);
+    expect(diagnostic.reader).toMatchObject({ pendingCount: 0, maxPendingCount: 1, completedReads: 1, failedReads: 0 });
+    expect(diagnostic.reader.lastRead).toMatchObject({ purpose: 'http', pendingAtEnqueue: 0, started: true, ok: true });
+    for (const field of ['queueWaitMs', 'readMs', 'roundTripMs']) {
+      expect(Number.isFinite(diagnostic.reader.lastRead[field])).toBe(true);
+      expect(diagnostic.reader.lastRead[field]).toBeGreaterThanOrEqual(0);
+    }
+    expect(diagnostic.reader.lastRead.queueWaitMs).toBeLessThanOrEqual(diagnostic.reader.lastRead.roundTripMs);
+    expect(diagnostic.reader.lastRead.readMs).toBeLessThanOrEqual(diagnostic.reader.lastRead.roundTripMs);
+    expect(diagnostic.snapshot).toMatchObject({ purpose: 'http' });
+    expect(diagnostic.response).toMatchObject({ transport: 'http', bytes: Buffer.byteLength(body) });
+    expect(JSON.stringify(diagnostic)).not.toContain('Build the local viewer');
+    expect(JSON.stringify(diagnostic)).not.toContain(directory);
+    expect((await (await fetch(`${origin}/api/work-view/diagnostics`)).json()).reader.completedReads).toBe(1);
+  });
+
+  it('measures a queued read separately from a lock-held read', async () => {
+    const lock = await restartOnLockableDatabase();
+    const reader = (routes as any).sourceReader;
+    lock.exec('BEGIN EXCLUSIVE');
+    try {
+      const held = reader.read(0, '', 'http');
+      await Bun.sleep(30);
+      const queued = reader.read(0, 'private-device', 'private request text');
+      await Bun.sleep(80);
+      expect(reader.getDiagnostics().pendingCount).toBe(2);
+      expect((await fetch(`${origin}/probe`, { signal: AbortSignal.timeout(1000) })).status).toBe(200);
+      lock.exec('ROLLBACK');
+      await Promise.all([held, queued]);
+      const diagnostic = reader.getDiagnostics();
+      expect(diagnostic.pendingCount).toBe(0);
+      expect(diagnostic.maxPendingCount).toBe(2);
+      expect(diagnostic.lastRead).toMatchObject({ purpose: 'snapshot', pendingAtEnqueue: 1, ok: true });
+      expect(diagnostic.lastRead.queueWaitMs).toBeGreaterThan(50);
+      expect(diagnostic.lastRead.readMs).toBeLessThan(diagnostic.lastRead.queueWaitMs);
+      expect(JSON.stringify(diagnostic)).not.toContain('private');
+      diagnostic.lastRead.purpose = 'changed';
+      expect(reader.getDiagnostics().lastRead.purpose).toBe('snapshot');
+    } finally {
+      if (lock.inTransaction) lock.exec('ROLLBACK');
+      lock.close();
+    }
+  });
+
+  it('bounds invalid duration values', () => {
+    expect([NaN, Infinity, -Infinity, -10].map(boundedDurationMs)).toEqual([0, 0, 0, 0]);
+    expect(boundedDurationMs(Number.MAX_VALUE)).toBe(86_400_000);
+  });
+
+  it('counts a disconnected source as a failed read without retaining its error', async () => {
+    source.exec('DROP TABLE work_state_entries');
+    const reader = (routes as any).sourceReader;
+    const result = await reader.read(0, '');
+    expect(result.agentView.source.connected).toBe(false);
+    expect(reader.getDiagnostics()).toMatchObject({ pendingCount: 0, completedReads: 1, failedReads: 1, lastRead: { ok: false } });
+    expect(JSON.stringify(reader.getDiagnostics())).not.toContain('work_state_entries');
+  });
+
+  it('clears pending diagnostics when the reader closes', async () => {
+    const lock = await restartOnLockableDatabase();
+    const reader = (routes as any).sourceReader;
+    lock.exec('BEGIN EXCLUSIVE');
+    try {
+      const outcome = reader.read(0, '').then(() => null, (error: Error) => error);
+      const closing = reader.close();
+      lock.exec('ROLLBACK');
+      await closing;
+      expect((await outcome)?.message).toBe('Work view reader closed');
+      expect(reader.getDiagnostics()).toMatchObject({ pendingCount: 0, completedReads: 2, failedReads: 1, lastRead: { ok: false } });
+    } finally {
+      if (lock.inTransaction) lock.exec('ROLLBACK');
+      lock.close();
+    }
+  });
+
+  it('the reader answers in the order it was asked', async () => {
+    const reader = (routes as any).sourceReader;
+    const order: string[] = [];
+    await Promise.all([
+      // The first answer takes more steps to reach its consumer, and still has to arrive first.
+      reader.read(0, '').then(async () => { for (let step = 0; step < 10; step++) await null; order.push('first'); }),
+      reader.read(0, '').then(() => { order.push('second'); }),
+      reader.read(120_000, '').then(() => { order.push('third'); }),
+    ]);
+    expect(order).toEqual(['first', 'second', 'third']);
+  });
+
+  it('never sends an older view after a newer one, with a write landing while a read is held', async () => {
+    const lock = await restartOnLockableDatabase();
+    const controller = new AbortController(); controllers.push(controller);
+    const reader = (await fetch(`${origin}/api/work-view/events`, { signal: controller.signal })).body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const views = () => buffer.split('\n\n').slice(0, -1).filter(block => block.startsWith('event: work-view\n'));
+    const collect = (async () => { for (;;) { const part = await reader.read(); if (part.done) return; buffer += decoder.decode(part.value, { stream: true }); } })().catch(() => undefined);
+    while (!views().length) await Bun.sleep(5);
+    lock.exec('BEGIN EXCLUSIVE');
+    try {
+      await Bun.sleep(60); // Ticks every 20 ms, so a background read is now held at the lock.
+      (routes as any).publish();
+      lock.exec('ROLLBACK');
+      append({ task: 'Keep the newest view', status: 'done', request_id: 'newest-request', human_request: 'Keep the newest view' });
+    } finally {
+      if (lock.inTransaction) lock.exec('ROLLBACK');
+      lock.close();
+    }
+    while (!views().some(view => view.includes('Keep the newest view'))) await Bun.sleep(5);
+    await Bun.sleep(200); // Ten more ticks.
+    const all = views();
+    const firstWithRow = all.findIndex(view => view.includes('Keep the newest view'));
+    expect(all.slice(firstWithRow).every(view => view.includes('Keep the newest view'))).toBe(true);
+    controller.abort();
+    await collect;
+  });
+
+  it('collapses reads while one is held, however often a publish or tick asks', async () => {
+    const lock = await restartOnLockableDatabase();
+    const controller = new AbortController(); controllers.push(controller);
+    const stream = (await fetch(`${origin}/api/work-view/events`, { signal: controller.signal })).body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (!buffer.includes('event: work-view\n')) buffer += decoder.decode((await stream.read()).value, { stream: true });
+    const sourceReader = (routes as any).sourceReader;
+    const realRead = sourceReader.read.bind(sourceReader);
+    let reads = 0;
+    sourceReader.read = (...args: [number, string]) => { reads++; return realRead(...args); };
+    lock.exec('BEGIN EXCLUSIVE');
+    try {
+      for (let ask = 0; ask < 20; ask++) { (routes as any).publish(); await Bun.sleep(5); }
+      expect(reads).toBeLessThanOrEqual(2); // One tick's read and one publish's read, with 20 ticks and 20 asks waiting on them.
+    } finally {
+      lock.exec('ROLLBACK');
+      lock.close();
+    }
+  });
+
+  it('ends a new event stream when its first read fails, so the page reconnects', async () => {
+    (routes as any).sourceReader.read = () => Promise.reject(new Error('reader is down'));
+    const controller = new AbortController(); controllers.push(controller);
+    const reader = (await fetch(`${origin}/api/work-view/events`, { signal: controller.signal })).body!.getReader();
+    while (!(await reader.read()).done) { /* retry line only */ }
+    expect(routes.getClientCount()).toBe(0);
+  });
+
   it('serves a work-product file only through the work-state entry that attached it', async () => {
     const image = join(directory, 'hero.png');
     writeFileSync(image, 'png-bytes');
@@ -119,6 +312,8 @@ describe('local work view', () => {
     expect(file.headers.get('content-type')).toContain('image/png');
     expect(file.headers.get('content-security-policy')).toBe('sandbox allow-scripts');
     expect(await file.text()).toBe('png-bytes');
+    const download = await fetch(`${origin}${products[0].fileUrl}?token=fixture`);
+    expect(download.headers.get('content-disposition')).toMatch(/^attachment; filename="?hero\.png"?$/);
     // Another local page cannot read the file through worker CORS.
     const foreign = await fetch(`${origin}${products[0].fileUrl}`, { headers: { Origin: 'http://localhost:1' } });
     expect(foreign.status).toBe(403);
@@ -172,6 +367,335 @@ describe('local work view', () => {
     expect((await review(updated)).status).toBe(200);
   });
 
+  it.each([false, true])('adopts a pre-product review once, including its override: %s', async withOverride => {
+    seedLinkedEvidence();
+    source.exec(`CREATE TABLE deliverables (id INTEGER PRIMARY KEY, project TEXT, content_session_id TEXT,
+      platform_source TEXT, title TEXT, kind TEXT, source_path TEXT, bucket_path TEXT, created_at_epoch INTEGER)`);
+    const original = join(directory, 'viewer.html');
+    const first = join(directory, 'viewer-first.html');
+    const revised = join(directory, 'viewer-revised.html');
+    writeFileSync(first, '<h1>Original viewer</h1>');
+    writeFileSync(revised, '<h1>Revised viewer</h1>');
+    const record = source.prepare(`INSERT INTO deliverables(project, content_session_id, platform_source, title,
+      kind, source_path, bucket_path, created_at_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    const at = Date.now();
+    record.run('example-project', 'conversation', 'codex', 'Local viewer', 'page', original, first, at);
+    const before = (await snapshot()).humanRequests[0];
+    const prior = contentFingerprint({ ...before, sourceProductHash: undefined });
+    expect(before.contentFingerprint).not.toBe(prior);
+    const checkedAt = at + 1;
+    const sidecar = new Database(reviewPath);
+    try {
+      sidecar.prepare('INSERT INTO work_view_reviews VALUES (?, ?, ?, ?)').run(before.id, prior, checkedAt, 'local-user');
+      if (withOverride) sidecar.prepare('INSERT INTO work_view_review_overrides VALUES (?, ?, ?, ?, ?)')
+        .run(before.id, prior, 1, checkedAt, null);
+      const adopted = (await snapshot()).humanRequests[0];
+      expect(adopted.review).toMatchObject({ checked: true, checkedAtEpoch: checkedAt, actor: 'local-user', mode: 'local' });
+      expect(sidecar.prepare('SELECT content_fingerprint FROM work_view_reviews WHERE request_id=?').get(before.id))
+        .toEqual({ content_fingerprint: before.contentFingerprint });
+      if (withOverride) expect(sidecar.prepare('SELECT content_fingerprint, changed_at_epoch FROM work_view_review_overrides WHERE request_id=?').get(before.id))
+        .toEqual({ content_fingerprint: before.contentFingerprint, changed_at_epoch: checkedAt });
+      await stop(); await start();
+      expect((await snapshot()).humanRequests[0].review.checked).toBe(true);
+
+      record.run('example-project', 'conversation', 'codex', 'Local viewer', 'page', original, revised, at + 2);
+      const updated = (await snapshot()).humanRequests[0];
+      expect(updated.contentFingerprint).not.toBe(adopted.contentFingerprint);
+      expect(updated.review.checked).toBe(false);
+      expect((await review({ ...before, contentFingerprint: prior })).status).toBe(409);
+      expect((await review(adopted)).status).toBe(409);
+      await stop(); await start();
+      expect((await snapshot()).humanRequests[0].review.checked).toBe(false);
+      expect((await review(updated)).status).toBe(200);
+    } finally { sidecar.close(); }
+  });
+
+  /** A conversation with a real ask and nothing else recorded (no observation, no work), so its card has no items. */
+  function seedAskOnlySession() {
+    const at = Date.now();
+    source.prepare('INSERT INTO sdk_sessions VALUES (2,?,?,?,?,?,?,?,?,?)').run(
+      'example-project', 'claude', 'ask-only', 'memory-2', 'Build the release cards', null, 'completed', at, at,
+    );
+    source.prepare('INSERT INTO user_prompts VALUES (2,2,1,?,?)').run('Build the release cards', at);
+  }
+
+  it.each([false, true])('keeps a check made before a card with no recorded work named its agent, including its override: %s', async withOverride => {
+    seedLinkedEvidence();
+    seedAskOnlySession();
+    const card = (await snapshot()).humanRequests.find((request: any) => request.items.length === 0);
+    expect(card.agentIds).toHaveLength(1);
+    expect(card.review.checked).toBe(false);
+    // The fingerprint this card had while it read "Agent not recorded" (#6505): the same content, no agents.
+    const unattributed = contentFingerprint({ ...card, agentIds: [] });
+    const sidecar = new Database(reviewPath);
+    try {
+      sidecar.prepare('INSERT INTO work_view_reviews VALUES (?, ?, ?, ?)').run(card.id, unattributed, 1234, 'local-user');
+      if (withOverride) sidecar.prepare('INSERT INTO work_view_review_overrides VALUES (?, ?, ?, ?, ?)')
+        .run(card.id, unattributed, 1, 1234, null);
+      const named = (await snapshot()).humanRequests.find((request: any) => request.id === card.id);
+      expect(named.agentIds).toHaveLength(1);
+      expect(named.review).toMatchObject({ checked: true, checkedAtEpoch: 1234, actor: 'local-user', mode: 'local' });
+      // The owner can still undo that check from the card as it reads now.
+      expect((await review(named, false)).status).toBe(200);
+      expect((await snapshot()).humanRequests.find((request: any) => request.id === card.id).review.checked).toBe(false);
+    } finally { sidecar.close(); }
+  });
+
+  it('still counts the agents that recorded work names: a check for the same card without them does not apply', async () => {
+    seedLinkedEvidence();
+    const card = (await snapshot()).humanRequests[0];
+    expect(card.items.length).toBeGreaterThan(0);
+    expect(card.agentIds.length).toBeGreaterThan(0);
+    const unattributed = contentFingerprint({ ...card, agentIds: [] });
+    expect(unattributed).not.toBe(card.contentFingerprint);
+    const sidecar = new Database(reviewPath);
+    try {
+      sidecar.prepare('INSERT INTO work_view_reviews VALUES (?, ?, ?, ?)').run(card.id, unattributed, 1234, 'local-user');
+      expect((await snapshot()).humanRequests[0].review.checked).toBe(false);
+    } finally { sidecar.close(); }
+  });
+
+  it('adopts an explicit pre-product unchecked override without inventing a check', async () => {
+    append({ task: 'Build the local viewer', work_product: ['https://github.com/example/project/pull/42'] });
+    const before = (await snapshot()).humanRequests[0];
+    const prior = contentFingerprint({ ...before, sourceProductHash: undefined });
+    const sidecar = new Database(reviewPath);
+    try {
+      sidecar.prepare('INSERT INTO work_view_review_overrides VALUES (?, ?, ?, ?, ?)').run(before.id, prior, 0, 1234, null);
+      expect((await snapshot()).humanRequests[0].review).toMatchObject({ checked: false, mode: 'local', legacy: false });
+      expect(sidecar.prepare('SELECT content_fingerprint, checked, changed_at_epoch, shared_review_hash FROM work_view_review_overrides WHERE request_id=?').get(before.id))
+        .toEqual({ content_fingerprint: before.contentFingerprint, checked: 0, changed_at_epoch: 1234, shared_review_hash: null });
+      expect(sidecar.prepare('SELECT COUNT(*) AS n FROM work_view_reviews').get()).toEqual({ n: 0 });
+    } finally { sidecar.close(); }
+  });
+
+  it('adopts a legacy check with no products before invalidating it on the first publication', async () => {
+    seedLinkedEvidence();
+    source.exec('ALTER TABLE tool_uses ADD COLUMN tool_response TEXT');
+    const before = (await snapshot()).humanRequests[0];
+    expect(before.workProduct).toEqual([]);
+    const prior = contentFingerprint({ ...before, sourceProductHash: undefined });
+    const sidecar = new Database(reviewPath);
+    try {
+      sidecar.prepare('INSERT INTO work_view_reviews VALUES (?, ?, ?, ?)').run(before.id, prior, 1234, 'local-user');
+      expect((await snapshot()).humanRequests[0].review).toMatchObject({ checked: true, checkedAtEpoch: 1234 });
+      expect(sidecar.prepare('SELECT content_fingerprint FROM work_view_reviews WHERE request_id=?').get(before.id))
+        .toEqual({ content_fingerprint: before.contentFingerprint });
+      source.prepare(`INSERT INTO tool_uses(id, project, platform_source, session_db_id, memory_session_id,
+        content_session_id, prompt_number, tool_name, tool_input, tool_response, created_at_epoch)
+        VALUES(2,?,?,?,?,?,?,?,?,?,?)`).run('example-project', 'codex', 1, 'memory', 'conversation', 1, 'Bash',
+        JSON.stringify({ command: 'gh pr create --title "Local viewer"' }),
+        JSON.stringify({ stdout: 'https://github.com/example/project/pull/42', exitCode: 0 }), Date.now());
+      expect((await snapshot()).humanRequests[0].review.checked).toBe(false);
+      expect((await review(before)).status).toBe(409);
+    } finally { sidecar.close(); }
+  });
+
+  it('rolls back both adoption writes if the override update fails and retries on the next read', async () => {
+    append({ task: 'Build the local viewer', work_product: ['https://github.com/example/project/pull/42'] });
+    const before = (await snapshot()).humanRequests[0];
+    const prior = contentFingerprint({ ...before, sourceProductHash: undefined });
+    const checkedAt = before.workProduct[0].atEpoch + 1;
+    const sidecar = new Database(reviewPath);
+    try {
+      sidecar.prepare('INSERT INTO work_view_reviews VALUES (?, ?, ?, ?)').run(before.id, prior, checkedAt, 'local-user');
+      sidecar.prepare('INSERT INTO work_view_review_overrides VALUES (?, ?, ?, ?, ?)').run(before.id, prior, 1, checkedAt, null);
+      sidecar.exec(`CREATE TRIGGER refuse_override_adoption BEFORE UPDATE ON work_view_review_overrides
+        BEGIN SELECT RAISE(ABORT, 'forced adoption failure'); END`);
+      expect((await snapshot()).source.connected).toBe(true);
+      for (const table of ['work_view_reviews', 'work_view_review_overrides']) {
+        expect(sidecar.prepare(`SELECT content_fingerprint FROM ${table} WHERE request_id=?`).get(before.id))
+          .toEqual({ content_fingerprint: prior });
+      }
+      sidecar.exec('DROP TRIGGER refuse_override_adoption');
+      expect((await snapshot()).humanRequests[0].review).toMatchObject({ checked: true, checkedAtEpoch: checkedAt });
+    } finally { sidecar.close(); }
+  });
+
+  it.each([
+    { kind: 'deliverable', time: 'later' },
+    { kind: 'publication', time: 'later' },
+    { kind: 'deliverable', time: 'same' },
+    { kind: 'deliverable', time: 'unknown' },
+  ])('does not adopt a check over output added before the first upgraded snapshot: %j', async ({ kind, time }) => {
+    const at = Date.now();
+    source.prepare('UPDATE work_state_entries SET created_at_epoch=? WHERE id=1').run(at - 20_000);
+    seedLinkedEvidence();
+    source.exec(`CREATE TABLE deliverables (id INTEGER PRIMARY KEY, project TEXT, content_session_id TEXT,
+      platform_source TEXT, title TEXT, kind TEXT, source_path TEXT, bucket_path TEXT, created_at_epoch INTEGER)`);
+    source.exec('ALTER TABLE tool_uses ADD COLUMN tool_response TEXT');
+    const original = join(directory, 'viewer.html');
+    const first = join(directory, 'viewer-first.html');
+    const revised = join(directory, 'viewer-revised.html');
+    writeFileSync(first, '<h1>Original viewer</h1>');
+    writeFileSync(revised, '<h1>Revised viewer</h1>');
+    const record = source.prepare(`INSERT INTO deliverables(project, content_session_id, platform_source, title,
+      kind, source_path, bucket_path, created_at_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    record.run('example-project', 'conversation', 'codex', 'Local viewer', 'page', original, first, at - 10_000);
+    const before = (await snapshot()).humanRequests[0];
+    const prior = contentFingerprint({ ...before, sourceProductHash: undefined });
+    const checkedAt = at - 5000;
+    const sidecar = new Database(reviewPath);
+    try {
+      sidecar.prepare('INSERT INTO work_view_reviews VALUES (?, ?, ?, ?)').run(before.id, prior, checkedAt, 'local-user');
+      sidecar.prepare('INSERT INTO work_view_review_overrides VALUES (?, ?, ?, ?, ?)').run(before.id, prior, 1, checkedAt, null);
+      // The old client checked the first product. More output arrives before
+      // the new client gets its first opportunity to adopt that old check.
+      const recordedAt = time === 'same' ? checkedAt : time === 'unknown' ? 'unknown' : at - 1000;
+      if (kind === 'deliverable') {
+        record.run('example-project', 'conversation', 'codex', 'Local viewer', 'page', original, revised, recordedAt);
+      } else {
+        source.prepare(`INSERT INTO tool_uses(id, project, platform_source, session_db_id, memory_session_id,
+          content_session_id, prompt_number, tool_name, tool_input, tool_response, created_at_epoch)
+          VALUES(2,?,?,?,?,?,?,?,?,?,?)`).run('example-project', 'codex', 1, 'memory', 'conversation', 1, 'Bash',
+          JSON.stringify({ command: 'gh pr create --title "Local viewer"' }),
+          JSON.stringify({ stdout: 'https://github.com/example/project/pull/42', exitCode: 0 }), recordedAt);
+      }
+      const updated = (await snapshot()).humanRequests[0];
+      expect(updated.workProduct).toHaveLength(2);
+      expect(contentFingerprint({ ...updated, sourceProductHash: undefined })).toBe(prior);
+      expect(updated.review.checked).toBe(false);
+      expect((await review({ ...before, contentFingerprint: prior })).status).toBe(409);
+      expect((await review(updated)).status).toBe(200);
+      expect((await snapshot()).humanRequests[0].review.checked).toBe(true);
+    } finally { sidecar.close(); }
+  });
+
+  it('preserves a current local decision instead of reviving an older check', async () => {
+    seedLinkedEvidence();
+    source.exec('ALTER TABLE tool_uses ADD COLUMN tool_response TEXT');
+    const record = source.prepare(`INSERT INTO tool_uses(id, project, platform_source, session_db_id, memory_session_id,
+      content_session_id, prompt_number, tool_name, tool_input, tool_response, created_at_epoch)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
+    const publish = (id: number) => record.run(id, 'example-project', 'codex', 1, 'memory', 'conversation', 1, 'Bash',
+      JSON.stringify({ command: 'gh pr create --title "Local viewer"' }),
+      JSON.stringify({ stdout: `https://github.com/example/project/pull/${id}`, exitCode: 0 }), Date.now());
+    publish(2);
+    const before = (await snapshot()).humanRequests[0];
+    const prior = contentFingerprint({ ...before, sourceProductHash: undefined });
+    const sidecar = new Database(reviewPath);
+    try {
+      sidecar.prepare('INSERT INTO work_view_reviews VALUES (?, ?, ?, ?)').run(before.id, prior, 1234, 'local-user');
+      sidecar.prepare('INSERT INTO work_view_review_overrides VALUES (?, ?, ?, ?, ?)').run(before.id, before.contentFingerprint, 0, 5678, null);
+      expect((await snapshot()).humanRequests[0].review.checked).toBe(false);
+      expect(sidecar.prepare('SELECT content_fingerprint, checked, changed_at_epoch FROM work_view_review_overrides WHERE request_id=?').get(before.id))
+        .toEqual({ content_fingerprint: before.contentFingerprint, checked: 0, changed_at_epoch: 5678 });
+      publish(3);
+      const updated = (await snapshot()).humanRequests[0];
+      expect(updated.contentFingerprint).not.toBe(before.contentFingerprint);
+      expect(updated.review.checked).toBe(false);
+    } finally { sidecar.close(); }
+  });
+
+  it('requires another check when a new deliverable revision is recorded for the same request', async () => {
+    seedLinkedEvidence();
+    source.exec(`CREATE TABLE deliverables (id INTEGER PRIMARY KEY, project TEXT, content_session_id TEXT,
+      platform_source TEXT, title TEXT, kind TEXT, source_path TEXT, bucket_path TEXT, created_at_epoch INTEGER)`);
+    const original = join(directory, 'viewer.html');
+    const first = join(directory, 'viewer-first.html');
+    const revised = join(directory, 'viewer-revised.html');
+    source.exec('ALTER TABLE observations ADD COLUMN files_modified TEXT');
+    source.prepare('UPDATE observations SET files_modified=? WHERE id=1').run(JSON.stringify([original]));
+    writeFileSync(first, '<h1>Original viewer</h1>');
+    writeFileSync(revised, '<h1>Revised viewer</h1>');
+    const record = source.prepare(`INSERT INTO deliverables(project, content_session_id, platform_source, title,
+      kind, source_path, bucket_path, created_at_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    const at = Date.now();
+    record.run('example-project', 'conversation', 'codex', 'Local viewer', 'page', original, first, at);
+    const before = (await snapshot()).humanRequests[0];
+    expect(before.workProduct.map((product: any) => product.url)).toEqual(['/api/deliverables/1/viewer-first.html']);
+    expect((await review(before)).status).toBe(200);
+    expect((await snapshot()).humanRequests[0].review.checked).toBe(true);
+
+    rmSync(first);
+    await stop(); await start();
+    const missing = (await snapshot()).humanRequests[0];
+    expect(missing.workProduct[0].available).toBe(false);
+    expect(missing.workProduct).toHaveLength(2); // The uncovered original is visible again.
+    expect(missing.contentFingerprint).toBe(before.contentFingerprint);
+    expect(missing.review.checked).toBe(true);
+
+    // Stop-hook metadata can arrive after the work-state result was checked.
+    // No prompt, observation, work-state entry or lifecycle flag changes.
+    record.run('example-project', 'conversation', 'codex', 'Local viewer', 'page', original, revised, at + 1);
+    const updated = (await snapshot()).humanRequests[0];
+    expect(updated.workProduct.some((product: any) => product.url === '/api/deliverables/2/viewer-revised.html')).toBe(true);
+    expect(updated.contentFingerprint).not.toBe(before.contentFingerprint);
+    expect(updated.review.checked).toBe(false);
+    expect((await review(before)).status).toBe(409);
+    expect((await review(updated)).status).toBe(200);
+
+  });
+
+  it('requires another check when a publication is recorded without another work-state update', async () => {
+    seedLinkedEvidence();
+    source.exec('ALTER TABLE tool_uses ADD COLUMN tool_response TEXT');
+    const before = (await snapshot()).humanRequests[0];
+    expect(before.workProduct).toEqual([]);
+    expect((await review(before)).status).toBe(200);
+    source.prepare(`INSERT INTO tool_uses(id, project, platform_source, session_db_id, memory_session_id,
+      content_session_id, prompt_number, tool_name, tool_input, tool_response, created_at_epoch)
+      VALUES(2,?,?,?,?,?,?,?,?,?,?)`).run('example-project', 'codex', 1, 'memory', 'conversation', 1, 'Bash',
+      JSON.stringify({ command: 'gh pr create --title "Local viewer"' }),
+      JSON.stringify({ stdout: 'https://github.com/example/project/pull/42', exitCode: 0 }), Date.now());
+    const updated = (await snapshot()).humanRequests[0];
+    expect(updated.workProduct.map((product: any) => product.url)).toEqual(['https://github.com/example/project/pull/42']);
+    expect(updated.contentFingerprint).not.toBe(before.contentFingerprint);
+    expect(updated.review.checked).toBe(false);
+    expect((await review(before)).status).toBe(409);
+    expect((await review(updated)).status).toBe(200);
+
+    source.prepare('UPDATE tool_uses SET tool_response=? WHERE id=2').run(JSON.stringify({
+      stdout: 'Created the requested pull request.\nhttps://github.com/example/project/pull/42', exitCode: 0,
+    }));
+    const samePublication = (await snapshot()).humanRequests[0];
+    expect(samePublication.contentFingerprint).toBe(updated.contentFingerprint);
+    expect(samePublication.review.checked).toBe(true);
+  });
+
+  it.each(['commit', 'branch'] as const)('versions a recorded local Git %s without a remote URL', async kind => {
+    seedLinkedEvidence();
+    source.exec('ALTER TABLE tool_uses ADD COLUMN tool_response TEXT');
+    const before = (await snapshot()).humanRequests[0];
+    expect((await review(before)).status).toBe(200);
+
+    const repository = join(directory, 'local repository');
+    mkdirSync(repository);
+    const gitConfig = join(directory, 'empty-gitconfig');
+    writeFileSync(gitConfig, '');
+    const git = (args: string[]) => {
+      const result = spawnSync('git', args, { cwd: repository, encoding: 'utf8',
+        env: { ...process.env, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitConfig } });
+      expect(result.status).toBe(0);
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.status };
+    };
+    git(['init', '-q']);
+    git(['config', 'user.name', 'Work View Fixture']);
+    git(['config', 'user.email', 'fixture@example.invalid']);
+    const commit = git(['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Local viewer']);
+    const response = kind === 'commit' ? commit : git(['switch', '-c', 'local-viewer']);
+    const command = kind === 'commit' ? 'git commit --allow-empty -m "Local viewer"' : 'git switch -c local-viewer';
+    source.prepare(`INSERT INTO tool_uses(id, project, platform_source, session_db_id, memory_session_id,
+      content_session_id, prompt_number, tool_name, tool_input, tool_response, created_at_epoch)
+      VALUES(2,?,?,?,?,?,?,?,?,?,?)`).run('example-project', 'codex', 1, 'memory', 'conversation', 1, 'Bash',
+      JSON.stringify({ command }), JSON.stringify(response), Date.now());
+
+    const read = await fetch(`${origin}/api/work-view`);
+    expect(read.status).toBe(200);
+    const updated = (await read.json()).humanRequests[0];
+    expect(updated.workProduct).toHaveLength(1);
+    expect(updated.workProduct[0].kind).toBe(kind);
+    expect(updated.workProduct[0].url).toBeUndefined();
+    expect(updated.contentFingerprint).not.toBe(before.contentFingerprint);
+    expect(updated.review.checked).toBe(false);
+    expect((await review(before)).status).toBe(409);
+    expect((await review(updated)).status).toBe(200);
+    await stop(); await start();
+    const restored = (await snapshot()).humanRequests[0];
+    expect(restored.contentFingerprint).toBe(updated.contentFingerprint);
+    expect(restored.review.checked).toBe(true);
+  });
+
   it('cannot mark completed child work checked without request completion', async () => {
     append({ task: 'Build the local viewer', request_complete: false });
     const request = (await snapshot()).humanRequests[0];
@@ -187,6 +711,24 @@ describe('local work view', () => {
     // Reopened after the review: the older 100% no longer counts.
     expect(isReportedReadyForCheck({ lifecycle: { ...doing, atEpoch: at + 60000 }, progress: { percent: 100, checkedAt: '2026-10-22T12:00:00Z' } })).toBe(false);
     expect(isReportedReadyForCheck({ lifecycle: null, progress: { percent: 90, checkedAt: '2026-10-22T12:00:00Z' } })).toBe(false);
+  });
+
+  it('lets a request Jev confidently judged finished be checked, as the viewer offers', async () => {
+    source.prepare('UPDATE work_state_entries SET fields=? WHERE id=1').run(JSON.stringify({
+      task: 'Build the local viewer', status: 'doing', request_id: 'viewer-request', human_request: 'Build a local work viewer', progress: 'Merged and verified.',
+    }));
+    const ledgerDir = join(directory, 'work-view');
+    mkdirSync(ledgerDir, { recursive: true });
+    await stop(); await start(null, ledgerDir);
+    const unlabeled = (await snapshot()).humanRequests[0];
+    expect(unlabeled.items[0].judgedStatus).toBeNull();
+    expect((await review(unlabeled)).status).toBe(409);
+    writeFileSync(join(ledgerDir, 'work-state-labels.json'), JSON.stringify({ schemaVersion: 1, failures: {}, labels: {
+      1: { at: new Date().toISOString(), model: 'typesafe/jev-1.14-test', state: 'finished', stateP: 0.9, nextField: null, nextP: null, resultField: null, resultP: null },
+    } }));
+    const labeled = (await snapshot()).humanRequests[0];
+    expect(labeled.items[0].judgedStatus).toBe('needs-review');
+    expect((await review(labeled)).status).toBe(200);
   });
 
   it('lets a request waiting for review be checked and unchecked', async () => {
@@ -388,7 +930,14 @@ describe('local work view', () => {
     const request = (await snapshot()).humanRequests[0];
     const controller = new AbortController(); controllers.push(controller);
     const response = await fetch(`${origin}/api/work-view/events`, { signal: controller.signal });
-    await response.body!.getReader().read();
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let initial = '';
+    while (!initial.includes('event: work-view')) {
+      const part = await reader.read();
+      if (part.done) throw new Error('event stream ended before its initial work view');
+      initial += decoder.decode(part.value, { stream: true });
+    }
     const liveSource = (routes as any).source;
     const initialRevision = liveSource.agentRevision;
     source.prepare('UPDATE observations SET narrative=? WHERE id=1').run('Corrected full evidence.');

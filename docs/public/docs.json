@@ -50,6 +50,7 @@
           "usage/private-tags",
           "usage/auto-redaction",
           "usage/export-import",
+          "usage/import-providers",
           "usage/memory-ingest",
           "usage/manual-recovery",
           "usage/folder-context"
@@ -72,10 +73,24 @@
         ]
       },
       {
+        "group": "Grok Build Integration",
+        "icon": "terminal",
+        "pages": [
+          "grok-build/index"
+        ]
+      },
+      {
         "group": "Antigravity CLI Integration",
         "icon": "terminal",
         "pages": [
           "antigravity-cli/setup"
+        ]
+      },
+      {
+        "group": "Gemini CLI Integration",
+        "icon": "terminal",
+        "pages": [
+          "gemini-cli/setup"
         ]
       },
       {
@@ -97,15 +112,57 @@
           "configuration/custom-anthropic-backends",
           "modes",
           "telemetry",
+          "auto-update",
           "development",
           "troubleshooting",
           "platform-integration",
+          "contextforge",
           "openclaw-integration",
           "hermes-integration",
+          "hermes-desktop-integration",
           "kimi-integration",
+          "omo-native-integration",
+          "cline",
+          "copilot-vscode",
+          "devin-integration",
+          "zcode-integration",
+          "mcode-integration",
+          "muse-code-integration",
+          "atomcode-integration",
+          "kilo",
+          "kiro",
           "qoder-integration",
+          "zed-integration",
           "screenpipe-integration",
-          "notion-export"
+          "aider-integration",
+          "eve-integration",
+          "notion-export",
+          "obsidian"
+        ]
+      },
+      {
+        "group": "Agent Frameworks",
+        "icon": "robot",
+        "pages": [
+          "ag2-integration",
+          "agno-integration",
+          "autogen-integration",
+          "claude-agent-sdk",
+          "crewai-integration",
+          "elizaos",
+          "google-adk-integration",
+          "haystack",
+          "langgraph-integration",
+          "llamaindex-integration",
+          "microsoft-agent-framework",
+          "n8n",
+          "openai-agents-integration",
+          "pipecat",
+          "pydantic-ai-integration",
+          "smolagents-integration",
+          "strands-agents-integration",
+          "vercel-ai-sdk",
+          "vercel-chat"
         ]
       },
       {
@@ -128,8 +185,7 @@
           "architecture/hooks",
           "architecture/worker-service",
           "architecture/database",
-          "architecture/search-architecture",
-          "architecture/pm2-to-bun-migration"
+          "architecture/search-architecture"
         ]
       }
     ]
@@ -189,6 +245,10 @@
     {
       "source": "/branches",
       "destination": "/development"
+    },
+    {
+      "source": "/architecture/pm2-to-bun-migration",
+      "destination": "/architecture-evolution"
     }
   ]
 }

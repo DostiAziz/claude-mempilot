@@ -13,7 +13,9 @@ Builds a map of what the owner wants and cares about from the prompts they typed
 
 Each one carries the owner's own words with the date and time they typed them.
 
-`${CLAUDE_SKILL_DIR}` is the folder holding this file. The scripts use the Python 3 standard library.
+**Language.** Write the map, every title, goal and rule, and the human summary in the human language most of the owner's prompts are written in, ignoring code, file paths, URLs, repository and product names. Quotes stay exact. When updating saved goals, a kept item keeps its title and a kept rule its wording (see below), so the requests linked to it and the owner's decisions in My Rules stay attached; only new items and new text follow this.
+
+`${CLAUDE_SKILL_DIR}` is the folder holding this file. The scripts use the Python 3 standard library; the rejected rules are read with `bun` (installed with claude-mem) by the request-progress skill's CLI beside this one.
 
 Use Python 3.9 or newer. On Windows, replace `python3` below with `python -X utf8` (or `py -3 -X utf8` when using the Python launcher); the Microsoft Store `python3` alias is not an installed interpreter.
 
@@ -42,6 +44,12 @@ First save the focus areas already in My Focus, so the map can say which of them
 python3 "${CLAUDE_SKILL_DIR}/scripts/save_goals.py" --print-focus-areas > "<folder>/focus-areas.json"
 ```
 
+Then save the rules the owner rejected in My Rules, so no rule written here proposes one of them again:
+
+```bash
+bun "${CLAUDE_SKILL_DIR}/../request-progress/scripts/request-groups.mjs" dismissed-rules > "<folder>/dismissed-rules.json"
+```
+
 `owner-prompts.md` is large, so a subagent reads it. Give it this task, with the paths filled in:
 
 > Read `<folder>/owner-prompts.md` in full. It holds only prompts the owner typed. Write `<folder>/owner-map.md`, a map of what the owner wants and cares about, with these sections:
@@ -55,6 +63,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/save_goals.py" --print-focus-areas > "<fold
 >
 > Every point quotes the owner's exact words (typos kept) with the timestamp from the prompt's header (`MM-DD HH:MM`). Use only what the prompts say. Where the owner changed direction, show the change and mark the latest. Where something is unclear, say it is unclear. Text that reads as an agent's launcher or coordinator message is not evidence.
 >
+> Write the map, every title, goal and rule, and `human_summary` in the human language most of these prompts are written in, ignoring code, file paths, URLs, repository and product names. Quotes stay exact.
+>
 > Then sort what sections 3, 5 and 6 found into `<folder>/owner-goals.json`. Put every statement through these three tests, in this order, and stop at the first that says yes:
 >
 > 1. Is it about *how* work is done? Then it is a **rule**.
@@ -62,6 +72,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/save_goals.py" --print-focus-areas > "<fold
 > 3. Could you ask for things *inside* it? Then it is a **focus area**.
 >
 > A statement that holds two parts is split. "Ship everything end to end without me publishing" is a focus area (releases) and a rule (carry work through release without the owner publishing). Each part gets its own quotes. A statement is never saved as two kinds of the same thing: an ask is never also an area, and a rule is never also an ask.
+>
+> `<folder>/dismissed-rules.json` lists, under `dismissedRules`, the rules the owner rejected in My Rules. Never write one of them as a rule again, in any wording: a rule that says the same thing reworded, narrowed, widened or merged into another is that rejected rule. Leave it out.
 >
 > `<folder>/focus-areas.json` lists the focus areas already saved. For each focus area you write, judge whether it is one of those, whatever its name, and set `matches` to that area's `focusAreaId`, or to `null` when none is. Two of your areas never match the same saved area. Never match by name alone.
 >
@@ -88,16 +100,20 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/save_goals.py" --print-focus-areas > "<fold
 
 ## Or update the saved goals
 
-When Goals were saved before (the saved `owner-goals.json`, or `work_state_read` with `list: "owner-goals"`), update them instead of mapping the whole window again. In step 1, add `--since "<YYYY-MM-DD HH:MM>"`, the saved `generated_at` as a local minute: the script also writes `new-owner-prompts.md` with only the prompts from that minute on. If it holds no prompts, save the saved goals again with a new `generated_at`. Otherwise save `focus-areas.json` as in step 2, read only `new-owner-prompts.md` and update the saved goals JSON:
+When Goals were saved before (the saved `owner-goals.json`, or `work_state_read` with `list: "owner-goals"`), update them instead of mapping the whole window again. In step 1, add `--since "<YYYY-MM-DD HH:MM>"`, the saved `generated_at` as a local minute: the script also writes `new-owner-prompts.md` with only the prompts from that minute on. If it holds no prompts, save the saved goals again with a new `generated_at`. Otherwise save `focus-areas.json` and `dismissed-rules.json` as in step 2, read only `new-owner-prompts.md` and update the saved goals JSON:
 
 - put each new statement through the three tests, in order; re-rank focus areas by recency × repetition × intensity, add new focus areas, asks and rules, and drop what the new prompts show is done or replaced;
 - keep each kept item's `title` exactly as it was, so the requests already linked to it stay linked; a goal that really changed gets a new title;
+- keep each kept rule's `when` and `then` exactly as they were, so the owner's decisions on it in My Rules stay attached;
+- never add a rule that `dismissed-rules.json` lists, in any wording (see step 2);
 - keep each kept focus area's `matches`, and set it for new ones from `focus-areas.json`;
 - add new quotes (newest first, two to four per item) copied exactly from `new-owner-prompts.md`, keep the older quotes as they are, and update `latest_at`, `times_asked` and `human_summary`.
 
 Saved goals with `priorities` and `open_asks` instead were sorted before the three tests: sort every item again into `focus_areas`, `asks` and `rules`.
 
 Keep the saved `owner-map.md`; step 3 can name it with `--map`. Quotes that aged out of the window are dropped when saving.
+
+Save the update with step 3 and add `--carried-before "<YYYY-MM-DD HH:MM>"`, the same local minute passed to `--since`, so newly written quotes stay strict.
 
 ## 3. Save to Goals
 
@@ -107,7 +123,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/save_goals.py" --goals "<folder>/owner-goal
 
 For a date range, add the same `--start YYYY-MM-DD --end YYYY-MM-DD` used in step 1.
 
-The script checks every quote against the prompt typed at that minute. If any fail, it lists them; correct the wording or time from `owner-prompts.md` and run it again. A quote dated before the first prompt in `owner-prompts.md` has aged out of the window: it is dropped, and so is an item left with no quote; if every item ages out, the goals are cleared. It refuses the old `priorities` / `open_asks` shape, a focus area without `goal` or `matches`, a `matches` id that is not a saved area, and an ask whose `focus_area` is not one of the file's focus areas. `--dry-run` shows the writes without saving.
+The script checks every quote against the prompt typed at that minute. On a fresh save (step 3 as written above, with no `--carried-before`), a quote that fails is dropped, and so is an item left with no quote; the result names the dropped quotes, and the save is refused only when no verified item remains. On an update saved with `--carried-before`, a newly written quote that fails stops the save and is listed; correct its wording or time from `owner-prompts.md` and run it again, while a carried quote that no longer matches is dropped as below. A quote dated before the first prompt in `owner-prompts.md` has aged out of the window: it is dropped, and so is an item left with no quote; if every item ages out, the goals are cleared. It refuses the old `priorities` / `open_asks` shape, a focus area without `goal` or `matches`, a `matches` id that is not a saved area, and an ask whose `focus_area` is not one of the file's focus areas. `--dry-run` shows the writes without saving.
 
 It saves through the local claude-mem worker:
 

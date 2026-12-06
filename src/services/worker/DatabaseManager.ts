@@ -7,7 +7,7 @@ import { ChromaSync } from '../sync/ChromaSync.js';
 import { CloudSync, isCloudSyncConfigured } from '../sync/CloudSync.js';
 import { BackupManager } from '../backup/BackupManager.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
-import { USER_SETTINGS_PATH, DB_PATH, DATA_DIR } from '../../shared/paths.js';
+import { USER_SETTINGS_PATH, DB_PATH, DATA_DIR, ensurePrivateDir } from '../../shared/paths.js';
 import { MediaStore } from '../media/store.js';
 import { MediaCloudClient, MediaCloudReplicaResolver, MediaCloudSync, mediaCloudUploadsEnabled } from '../media/cloud.js';
 import { cmemProOrigin } from '../../shared/cmem-gateway.js';
@@ -20,6 +20,9 @@ import { parseRetentionDays } from '../../shared/retention-days.js';
 import type { DBSession } from '../worker-types.js';
 import type { ProviderRegistry } from '../../shared/ProviderRegistry.js';
 import { resetDirtyFilesBuffer } from '../code-graph/DirtyFilesBuffer.js';
+import { ensureLocalDeviceIdentity } from '../sync/local-device-identity.js';
+import { SyncRecoveryReader } from '../sync/SyncRecoveryReader.js';
+import { initializeConflictRecoverySchema, SyncConflictRecovery } from '../sync/SyncConflictRecovery.js';
 
 export class DatabaseManager {
   private db: Database | null = null;
@@ -28,19 +31,36 @@ export class DatabaseManager {
   private chromaSync: ChromaSync | null = null;
   private providerRegistry: ProviderRegistry | null = null;
   private cloudSync: CloudSync | null = null;
+  private syncRecoveryReader: SyncRecoveryReader | null = null;
+  private syncConflictRecovery: SyncConflictRecovery | null = null;
   private backupManager: BackupManager | null = null;
   private mediaStore: MediaStore | null = null;
   private mediaCleanupTimer: ReturnType<typeof setInterval> | null = null;
   private mediaCloudSync: MediaCloudSync | null = null;
   private mediaReplicaResolver: MediaCloudReplicaResolver | null = null;
 
+  private rawSearchEnabled = false;
+  private rawSearchAbort = new AbortController();
+
+  async initializeToolUseSearch(): Promise<void> {
+    await this.sessionSearch?.configureToolUseIndex(this.rawSearchEnabled, this.rawSearchAbort.signal);
+  }
+
   async initialize(): Promise<void> {
+    // The runtime hands this manager an already-open database, so the SessionStore and SessionSearch
+    // constructors never take their path-based branch here. Tighten the directory that is about to
+    // hold the database, its WAL files and the settings before anything opens it.
+    ensurePrivateDir(DATA_DIR);
     // Guard before pragmas: journal_mode = WAL persistently rewrites the file,
     // so a database whose schema is newer than this binary's chain must be
     // refused before the shared open touches it (#3609 step 2).
     this.db = openGuardedSqliteDatabase(DB_PATH);
 
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    this.rawSearchEnabled = settings.CLAUDE_MEM_TOOL_USES_SEARCH_ENABLED === 'true';
+    // Shared local work has an origin before credentials exist. Later cloud
+    // configuration reuses this identity rather than orphaning its records.
+    settings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID = ensureLocalDeviceIdentity(this.db, USER_SETTINGS_PATH, settings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID);
 
     // Cloud sync is active iff token, user id, and Hub URL are all non-empty
     // (CloudSync.isConfigured's exact predicate). Evaluated once here and
@@ -78,7 +98,9 @@ export class DatabaseManager {
     this.mediaReplicaResolver = new MediaCloudReplicaResolver(this.mediaStore, mediaCloudClient);
     if (mediaCloudClient) {
       this.mediaCloudSync = new MediaCloudSync(this.db, this.mediaStore, mediaCloudClient, {
-        uploadsEnabled: mediaCloudUploadsEnabled(settings),
+        // Read fresh each drain (every 30 s): the "Keep images" switch saves
+        // to settings.json and must take effect without a restart.
+        uploadsEnabled: () => mediaCloudUploadsEnabled(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH)),
       });
       this.mediaCloudSync.start();
     }
@@ -94,6 +116,20 @@ export class DatabaseManager {
     // nudges are free no-ops.
     if (cloudSyncConfigured) {
       this.cloudSync = new CloudSync(this.db, settings, { healthFilePath: defaultSyncHealthFilePath() });
+      const deviceId = this.cloudSync.status().deviceId;
+      this.syncRecoveryReader = new SyncRecoveryReader(DB_PATH, deviceId, () => this.cloudSync!.recoveryFlags());
+      initializeConflictRecoverySchema(this.db);
+      // Repair POSTs carry the token, so they get only the hub URL CloudSync
+      // validated; a refused URL leaves repair unavailable, not pointed at it.
+      const hubUrl = this.cloudSync.requestHubUrl();
+      if (hubUrl) {
+        this.syncConflictRecovery = new SyncConflictRecovery(this.db, {
+          deviceId, userId: settings.CLAUDE_MEM_CLOUD_SYNC_USER_ID,
+          hubUrl, authToken: settings.CLAUDE_MEM_CLOUD_SYNC_TOKEN,
+          readEvidence: (kind, originLocalId) => this.syncRecoveryReader!.conflictEvidence(kind, originLocalId),
+          listEvidence: limit => this.syncRecoveryReader!.conflicts(limit),
+        });
+      }
     } else {
       // Sync is off: no banner for a feature not in use, and no queue that
       // nothing will ever drain (#4228).
@@ -117,6 +153,10 @@ export class DatabaseManager {
 
   async close(): Promise<void> {
     resetDirtyFilesBuffer();
+    // Stop any index build in flight, then arm a fresh signal: a busy init
+    // retry (db-init-retry.ts) calls initialize() again on this manager.
+    this.rawSearchAbort.abort();
+    this.rawSearchAbort = new AbortController();
     if (this.mediaCleanupTimer) clearInterval(this.mediaCleanupTimer);
     this.mediaCleanupTimer = null;
     this.mediaCloudSync?.stop();
@@ -127,10 +167,17 @@ export class DatabaseManager {
 
     this.cloudSync?.stop();
     this.cloudSync = null;
+    this.syncRecoveryReader?.close();
+    this.syncRecoveryReader = null;
+    this.syncConflictRecovery = null;
 
-    this.backupManager?.stop();
+    await this.backupManager?.stop();
     this.backupManager = null;
 
+    // The store prepares hot-path statements on this shared connection. Bun
+    // keeps the connection and the database file alive until they are
+    // finalized, so drain the cache before the close below.
+    this.sessionStore?.finalizeCachedStatements();
     this.sessionStore = null;
     this.sessionSearch = null;
 
@@ -181,6 +228,9 @@ export class DatabaseManager {
   getCloudSync(): CloudSync | null {
     return this.cloudSync;
   }
+
+  getSyncRecoveryReader(): SyncRecoveryReader | null { return this.syncRecoveryReader; }
+  getSyncConflictRecovery(): SyncConflictRecovery | null { return this.syncConflictRecovery; }
 
   getBackupManager(): BackupManager | null {
     return this.backupManager;

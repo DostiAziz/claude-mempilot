@@ -5,6 +5,7 @@ import {
   SearchResults,
   StrategySearchResult,
   SEARCH_CONSTANTS,
+  acceptsSemanticDistance,
   isCategoryRequested,
   buildCategoryWhereFilter,
   ChromaMetadata,
@@ -14,6 +15,7 @@ import {
   UserPromptSearchResult
 } from '../types.js';
 import { ChromaSync, type ChromaQueryProgress } from '../../../sync/ChromaSync.js';
+import { CHROMA_SEARCH_BUDGET_MS } from '../../../sync/chroma-search-budget.js';
 import { SessionStore } from '../../../sqlite/SessionStore.js';
 import { logger } from '../../../../utils/logger.js';
 import { normalizePlatformSource } from '../../../../shared/platform-source.js';
@@ -30,7 +32,8 @@ export class ChromaSearchStrategy {
      * Chroma matches (CLAUDE_MEM_SEARCH_RECENCY_DAYS). 0 disables it; an
      * explicit `dateRange` on a request always wins over it.
      */
-    private defaultRecencyWindowMs: number = SEARCH_CONSTANTS.RECENCY_WINDOW_MS
+    private defaultRecencyWindowMs: number = SEARCH_CONSTANTS.RECENCY_WINDOW_MS,
+    private maxDistance: number = Infinity
   ) {}
 
   private emptyResult(strategy: 'chroma'): StrategySearchResult {
@@ -55,7 +58,8 @@ export class ChromaSearchStrategy {
       platformSource,
       dateRange,
       orderBy = 'date_desc',
-      ignoreDefaultRecencyWindow = false
+      ignoreDefaultRecencyWindow = false,
+      keepCandidateWindow = false
     } = options;
 
     if (!query) {
@@ -77,7 +81,7 @@ export class ChromaSearchStrategy {
       searchObservations, searchSessions, searchPrompts,
       obsType, concepts, files, orderBy, limit, offset, project,
       projects: readKeys.length > 0 ? readKeys : undefined,
-      platformSource, dateRange, ignoreDefaultRecencyWindow
+      platformSource, dateRange, ignoreDefaultRecencyWindow, keepCandidateWindow
     });
   }
 
@@ -99,6 +103,7 @@ export class ChromaSearchStrategy {
       platformSource?: string;
       dateRange?: DateRange;
       ignoreDefaultRecencyWindow: boolean;
+      keepCandidateWindow: boolean;
     }
   ): Promise<StrategySearchResult> {
     const offset = Number(options.offset);
@@ -112,6 +117,7 @@ export class ChromaSearchStrategy {
     const observationCache = new Map<number, ObservationSearchResult | undefined>();
     const sessionCache = new Map<number, SessionSummarySearchResult | undefined>();
     const promptCache = new Map<number, UserPromptSearchResult | undefined>();
+    const acceptsDate = this.recencyFilter(options.dateRange, options.ignoreDefaultRecencyWindow);
     let results: SearchResults = { observations: [], sessions: [], prompts: [] };
     let budgetReached = false;
     const sqlOptions = {
@@ -125,19 +131,22 @@ export class ChromaSearchStrategy {
       sessions: options.searchSessions,
       prompts: options.searchPrompts,
     }, sqlOptions);
+    // Every widening step and filtered retry shares one deadline, so a slow
+    // first read cannot leave a later one running past the caller's budget;
+    // when it runs out, the search falls back to SQLite/FTS5 as a whole.
+    const deadline = Date.now() + CHROMA_SEARCH_BUDGET_MS;
 
     while (true) {
       const progress: ChromaQueryProgress = {};
-      const chromaResults = await this.chromaSync.queryChroma(query, candidateLimit, whereFilter, progress, fallbackRowIds);
-      const recentItems = this.filterByRecency(chromaResults, options.dateRange, options.ignoreDefaultRecencyWindow);
-      const categorized = this.categorizeByDocType(recentItems, options);
+      const chromaResults = await this.chromaSync.queryChroma(query, candidateLimit, whereFilter, progress, fallbackRowIds, deadline);
+      const categorized = this.categorizeByDocType(chromaResults, options);
       results = {
         observations: this.hydrateCandidates(categorized.obsIds, observationCache, ids =>
-          this.sessionStore.getObservationsByIds(ids, { ...sqlOptions, type: options.obsType, concepts: options.concepts, files: options.files }), options.orderBy),
+          this.sessionStore.getObservationsByIds(ids, { ...sqlOptions, type: options.obsType, concepts: options.concepts, files: options.files }), options.orderBy, acceptsDate),
         sessions: this.hydrateCandidates(categorized.sessionIds, sessionCache, ids =>
-          this.sessionStore.getSessionSummariesByIds(ids, sqlOptions), options.orderBy),
+          this.sessionStore.getSessionSummariesByIds(ids, sqlOptions), options.orderBy, acceptsDate),
         prompts: this.hydrateCandidates(categorized.promptIds, promptCache, ids =>
-          this.sessionStore.getUserPromptsByIds(ids, sqlOptions), options.orderBy),
+          this.sessionStore.getUserPromptsByIds(ids, sqlOptions), options.orderBy, acceptsDate),
       };
       // Each requested category is paged independently. A full prompt page
       // cannot make a partial observation or summary page sufficient.
@@ -153,11 +162,12 @@ export class ChromaSearchStrategy {
       candidateLimit = Math.min(candidateLimit * 2, maxCandidates);
     }
 
+    const end = options.keepCandidateWindow ? undefined : offset + limit;
     return {
       results: {
-        observations: results.observations.slice(offset, offset + limit),
-        sessions: results.sessions.slice(offset, offset + limit),
-        prompts: results.prompts.slice(offset, offset + limit),
+        observations: results.observations.slice(offset, end),
+        sessions: results.sessions.slice(offset, end),
+        prompts: results.prompts.slice(offset, end),
       },
       usedChroma: true,
       strategy: 'chroma',
@@ -169,14 +179,17 @@ export class ChromaSearchStrategy {
     ids: number[],
     cache: Map<number, T | undefined>,
     hydrate: (ids: number[]) => T[],
-    orderBy: 'relevance' | 'date_desc' | 'date_asc'
+    orderBy: 'relevance' | 'date_desc' | 'date_asc',
+    acceptsDate: (row: T) => boolean
   ): T[] {
     const unseen = ids.filter(id => !cache.has(id));
     for (let offset = 0; offset < unseen.length; offset += 500) {
       const batch = unseen.slice(offset, offset + 500);
       // Cache rejected IDs too. Repeated prefixes must not repeat native work.
       for (const id of batch) cache.set(id, undefined);
-      for (const row of hydrate(batch)) cache.set(row.id, row);
+      // Sync can update SQLite before its Chroma metadata copy. Apply the
+      // date window to the current row, before counting or paging survivors.
+      for (const row of hydrate(batch)) if (acceptsDate(row)) cache.set(row.id, row);
     }
     const rows = ids.flatMap(id => {
       const row = cache.get(id);
@@ -211,36 +224,31 @@ export class ChromaSearchStrategy {
     return { $and: filters };
   }
 
-  private filterByRecency(chromaResults: {
-    ids: number[];
-    metadatas: ChromaMetadata[];
-  }, dateRange: DateRange | undefined, ignoreDefaultRecencyWindow: boolean): Array<{ id: number; meta: ChromaMetadata }> {
+  private recencyFilter(
+    dateRange: DateRange | undefined,
+    ignoreDefaultRecencyWindow: boolean
+  ): (row: { created_at_epoch: number }) => boolean {
     let startEpoch: number | undefined;
     let endEpoch: number | undefined;
 
     if (dateRange) {
-      if (dateRange.start) {
+      if (dateRange.start != null && dateRange.start !== '') {
         startEpoch = resolveDateBound(dateRange.start, 'start');
       }
-      if (dateRange.end) {
+      if (dateRange.end != null && dateRange.end !== '') {
         endEpoch = resolveDateBound(dateRange.end, 'end');
       }
     } else if (!ignoreDefaultRecencyWindow && this.defaultRecencyWindowMs > 0) {
       startEpoch = Date.now() - this.defaultRecencyWindowMs;
     }
 
-    // ChromaSync deduplicates by (document type, SQLite id) and returns
-    // aligned arrays. IDs are table-local: an observation and a prompt can
-    // both be id 1, so keying metadata by the numeric id loses one category.
-    return chromaResults.ids
-      .map((id, index) => ({ id, meta: chromaResults.metadatas[index] }))
-      .filter(item => item.meta && item.meta.created_at_epoch != null
-        && (!startEpoch || item.meta.created_at_epoch >= startEpoch)
-        && (!endEpoch || item.meta.created_at_epoch <= endEpoch));
+    return row => row.created_at_epoch != null
+      && (startEpoch === undefined || row.created_at_epoch >= startEpoch)
+      && (endEpoch === undefined || row.created_at_epoch <= endEpoch);
   }
 
   private categorizeByDocType(
-    items: Array<{ id: number; meta: ChromaMetadata }>,
+    chromaResults: { ids: number[]; distances: number[]; metadatas: ChromaMetadata[] },
     options: {
       searchObservations: boolean;
       searchSessions: boolean;
@@ -251,14 +259,18 @@ export class ChromaSearchStrategy {
     const sessionIds: number[] = [];
     const promptIds: number[] = [];
 
-    for (const item of items) {
-      const docType = item.meta?.doc_type;
+    // ChromaSync deduplicates by (document type, SQLite id) and returns
+    // aligned arrays. IDs are table-local: an observation and a prompt can
+    // both be id 1, so keying metadata by the numeric id loses one category.
+    for (const [index, id] of chromaResults.ids.entries()) {
+      if (!acceptsSemanticDistance(chromaResults.distances?.[index], this.maxDistance)) continue;
+      const docType = chromaResults.metadatas[index]?.doc_type;
       if (docType === 'observation' && options.searchObservations) {
-        obsIds.push(item.id);
+        obsIds.push(id);
       } else if (docType === 'session_summary' && options.searchSessions) {
-        sessionIds.push(item.id);
+        sessionIds.push(id);
       } else if (docType === 'user_prompt' && options.searchPrompts) {
-        promptIds.push(item.id);
+        promptIds.push(id);
       }
     }
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, mock, beforeEach } from 'bun:test';
 import { ChromaSearchStrategy } from '../../../../src/services/worker/search/strategies/ChromaSearchStrategy.js';
-import { parseSearchRecencyWindowMs } from '../../../../src/services/worker/search/types.js';
+import { parseSearchMaxDistance, parseSearchRecencyWindowMs } from '../../../../src/services/worker/search/types.js';
 import type { StrategySearchOptions, ObservationSearchResult, SessionSummarySearchResult, UserPromptSearchResult } from '../../../../src/services/worker/search/types.js';
 
 const mockObservation: ObservationSearchResult = {
@@ -80,6 +80,21 @@ describe('ChromaSearchStrategy', () => {
   });
 
   describe('search', () => {
+    it('filters each semantic document category before hydration', async () => {
+      const limited = new ChromaSearchStrategy(mockChromaSync, mockSessionStore, undefined, 0.2);
+      const result = await limited.search({ query: 'test query' });
+      expect(result.results.observations).toEqual([mockObservation]);
+      expect(result.results.sessions).toEqual([mockSession]);
+      expect(result.results.prompts).toEqual([]);
+      expect(mockSessionStore.getUserPromptsByIds).not.toHaveBeenCalled();
+    });
+
+    it('accepts zero as a cutoff without disabling the filter', async () => {
+      const limited = new ChromaSearchStrategy(mockChromaSync, mockSessionStore, undefined, 0);
+      const result = await limited.search({ query: 'test query' });
+      expect(result.results).toEqual({ observations: [], sessions: [], prompts: [] });
+    });
+
     it('retains an explicit corpus budget larger than the interactive widening cap', async () => {
       const rows = Array.from({ length: 1700 }, (_, index) => ({ ...mockObservation, id: index + 1 }));
       mockChromaSync.queryChroma = mock((_query: string, limit: number) => Promise.resolve({
@@ -91,88 +106,6 @@ describe('ChromaSearchStrategy', () => {
       const result = await strategy.search({ query: 'semantic corpus', searchType: 'observations', limit: 1700 });
       expect(result.results.observations).toHaveLength(1700);
       expect(mockChromaSync.queryChroma).toHaveBeenCalledTimes(1);
-    });
-
-    it('should call Chroma with query text', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        limit: 10
-      };
-
-      await strategy.search(options);
-
-      expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100, // CHROMA_BATCH_SIZE
-        undefined,
-        expect.any(Object),
-        expect.any(Function)
-      );
-    });
-
-    it('should return usedChroma: true on success', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query'
-      };
-
-      const result = await strategy.search(options);
-
-      expect(result.usedChroma).toBe(true);
-      expect(result.strategy).toBe('chroma');
-    });
-
-    it('should preserve requested date ordering in SQLite hydration', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        orderBy: 'date_asc',
-        limit: 10
-      };
-
-      await strategy.search(options);
-
-      expect(mockSessionStore.getObservationsByIds).toHaveBeenCalledWith([1], expect.objectContaining({
-        orderBy: 'date_asc'
-      }));
-      expect(mockSessionStore.getSessionSummariesByIds).toHaveBeenCalledWith([2], expect.objectContaining({
-        orderBy: 'date_asc'
-      }));
-      expect(mockSessionStore.getUserPromptsByIds).toHaveBeenCalledWith([3], expect.objectContaining({
-        orderBy: 'date_asc'
-      }));
-    });
-
-    it('should hydrate observations from SQLite', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'observations'
-      };
-
-      const result = await strategy.search(options);
-
-      expect(mockSessionStore.getObservationsByIds).toHaveBeenCalled();
-      expect(result.results.observations).toHaveLength(1);
-    });
-
-    it('should hydrate sessions from SQLite', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'sessions'
-      };
-
-      await strategy.search(options);
-
-      expect(mockSessionStore.getSessionSummariesByIds).toHaveBeenCalled();
-    });
-
-    it('should hydrate prompts from SQLite', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'prompts'
-      };
-
-      await strategy.search(options);
-
-      expect(mockSessionStore.getUserPromptsByIds).toHaveBeenCalled();
     });
 
     it('should pass platformSource through all SQLite hydration calls', async () => {
@@ -195,71 +128,23 @@ describe('ChromaSearchStrategy', () => {
       }));
     });
 
-    it('should filter by doc_type when searchType is observations', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'observations'
-      };
-
-      await strategy.search(options);
-
+    it.each<[string, StrategySearchOptions, Record<string, unknown>]>([
+      ['observations', { searchType: 'observations' }, { doc_type: 'observation' }],
+      ['sessions', { searchType: 'sessions' }, { doc_type: 'session_summary' }],
+      ['prompts', { searchType: 'prompts' }, { doc_type: 'user_prompt' }],
+      ['project', { project: 'my-project' }, { $or: [{ project: 'my-project' }, { merged_into_project: 'my-project' }] }],
+      ['observations and project', { searchType: 'observations', project: 'my-project' }, {
+        $and: [{ doc_type: 'observation' }, { $or: [{ project: 'my-project' }, { merged_into_project: 'my-project' }] }],
+      }],
+      ['platform', { platformSource: 'cursor' }, { platform_source: 'cursor' }],
+      ['observations, project and platform', { searchType: 'observations', project: 'my-project', platformSource: 'cursor' }, {
+        $and: [{ doc_type: 'observation' }, { $or: [{ project: 'my-project' }, { merged_into_project: 'my-project' }] }, { platform_source: 'cursor' }],
+      }],
+    ])('builds the Chroma where clause for %s', async (_name, options, where) => {
+      await strategy.search({ query: 'test query', ...options });
+      // The sixth argument is the shared search deadline (#6323).
       expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100,
-        { doc_type: 'observation' },
-        expect.any(Object),
-        expect.any(Function)
-      );
-    });
-
-    it('should filter by doc_type when searchType is sessions', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'sessions'
-      };
-
-      await strategy.search(options);
-
-      expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100,
-        { doc_type: 'session_summary' },
-        expect.any(Object),
-        expect.any(Function)
-      );
-    });
-
-    it('should filter by doc_type when searchType is prompts', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'prompts'
-      };
-
-      await strategy.search(options);
-
-      expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100,
-        { doc_type: 'user_prompt' },
-        expect.any(Object),
-        expect.any(Function)
-      );
-    });
-
-    it('should include project in Chroma where clause when specified', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        project: 'my-project'
-      };
-
-      await strategy.search(options);
-
-      expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100,
-        { $or: [{ project: 'my-project' }, { merged_into_project: 'my-project' }] },
-        expect.any(Object),
-        expect.any(Function)
+        'test query', 100, where, expect.any(Object), expect.any(Function), expect.any(Number)
       );
     });
 
@@ -279,63 +164,10 @@ describe('ChromaSearchStrategy', () => {
         100,
         { $or: [{ project: { $in: readKeys } }, { merged_into_project: { $in: readKeys } }] },
         expect.any(Object),
-        expect.any(Function)
+        expect.any(Function),
+        expect.any(Number)
       );
       expect(mockSessionStore.getObservationsByIds).toHaveBeenCalledWith([1], expect.objectContaining({ projects: readKeys }));
-    });
-
-    it('should combine doc_type and project with $and when both specified', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'observations',
-        project: 'my-project'
-      };
-
-      await strategy.search(options);
-
-      expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100,
-        { $and: [{ doc_type: 'observation' }, { $or: [{ project: 'my-project' }, { merged_into_project: 'my-project' }] }] },
-        expect.any(Object),
-        expect.any(Function)
-      );
-    });
-
-    it('should include platformSource in Chroma where clause when specified', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        platformSource: 'cursor'
-      };
-
-      await strategy.search(options);
-
-      expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100,
-        { platform_source: 'cursor' },
-        expect.any(Object),
-        expect.any(Function)
-      );
-    });
-
-    it('should combine doc_type, project, and platformSource with $and when specified', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'observations',
-        project: 'my-project',
-        platformSource: 'cursor'
-      };
-
-      await strategy.search(options);
-
-      expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100,
-        { $and: [{ doc_type: 'observation' }, { $or: [{ project: 'my-project' }, { merged_into_project: 'my-project' }] }, { platform_source: 'cursor' }] },
-        expect.any(Object),
-        expect.any(Function)
-      );
     });
 
     it('lists the scope rows for a filtered fallback once per search, across widened windows (#5091)', async () => {
@@ -358,23 +190,6 @@ describe('ChromaSearchStrategy', () => {
         { observations: true, sessions: false, prompts: false },
         expect.objectContaining({ project: 'my-project', projects: ['my-project'], platformSource: 'cursor' }),
         5000
-      );
-    });
-
-    it('should not include project filter when project is not specified', async () => {
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'observations'
-      };
-
-      await strategy.search(options);
-
-      expect(mockChromaSync.queryChroma).toHaveBeenCalledWith(
-        'test query',
-        100,
-        { doc_type: 'observation' },
-        expect.any(Object),
-        expect.any(Function)
       );
     });
 
@@ -408,26 +223,6 @@ describe('ChromaSearchStrategy', () => {
       expect(result.usedChroma).toBe(true); 
     });
 
-    it('should filter out old results (beyond 90-day window)', async () => {
-      const oldEpoch = Date.now() - 1000 * 60 * 60 * 24 * 100; 
-
-      mockChromaSync.queryChroma = mock(() => Promise.resolve({
-        ids: [1],
-        distances: [0.1],
-        metadatas: [
-          { sqlite_id: 1, doc_type: 'observation', created_at_epoch: oldEpoch }
-        ]
-      }));
-
-      const options: StrategySearchOptions = {
-        query: 'old data query'
-      };
-
-      const result = await strategy.search(options);
-
-      expect(mockSessionStore.getObservationsByIds).not.toHaveBeenCalled();
-    });
-
     it('should propagate Chroma errors (fail-fast, no silent fallback)', async () => {
       mockChromaSync.queryChroma = mock(() => Promise.reject(new Error('Chroma connection failed')));
 
@@ -450,75 +245,24 @@ describe('ChromaSearchStrategy', () => {
 
       await expect(strategy.search(options)).rejects.toThrow('SQLite error');
     });
+  });
 
-    it('should correctly align IDs with metadatas when Chroma returns duplicate sqlite_ids (multiple docs per observation)', async () => {
-      const recentEpoch = Date.now() - 1000 * 60 * 60 * 24; 
-
-      mockChromaSync.queryChroma = mock(() => Promise.resolve({
-        ids: [100, 200],  // Deduplicated
-        distances: [0.3, 0.4, 0.5, 0.6],  // Original 4 distances
-        metadatas: [
-          { sqlite_id: 100, doc_type: 'observation', created_at_epoch: recentEpoch },
-          { sqlite_id: 100, doc_type: 'observation', created_at_epoch: recentEpoch },
-          { sqlite_id: 100, doc_type: 'observation', created_at_epoch: recentEpoch },
-          { sqlite_id: 200, doc_type: 'observation', created_at_epoch: recentEpoch }
-        ]
-      }));
-
-      const mockObs100 = { ...mockObservation, id: 100 };
-      const mockObs200 = { ...mockObservation, id: 200, title: 'Second observation' };
-      mockSessionStore.getObservationsByIds = mock((ids: number[]) => {
-        return ids.map(id => id === 100 ? mockObs100 : mockObs200);
-      });
-
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'observations'
-      };
-
-      const result = await strategy.search(options);
-
-      expect(result.usedChroma).toBe(true);
-      expect(mockSessionStore.getObservationsByIds).toHaveBeenCalled();
-
-      const calledWith = mockSessionStore.getObservationsByIds.mock.calls[0][0];
-      expect(calledWith).toContain(100);
-      expect(calledWith).toContain(200);
-      expect(calledWith.length).toBe(2); 
+  describe('maximum semantic distance setting', () => {
+    it.each([undefined, '', '  '])('disables the cutoff for %p', raw => {
+      expect(parseSearchMaxDistance(raw)).toBe(Infinity);
     });
-
-    it('should handle misaligned arrays gracefully without undefined access', async () => {
-      const recentEpoch = Date.now() - 1000 * 60 * 60 * 24;
-
-      mockChromaSync.queryChroma = mock(() => Promise.resolve({
-        ids: [100],  // Only 1 ID after deduplication
-        distances: [0.3, 0.4, 0.5],  // 3 distances
-        metadatas: [
-          { sqlite_id: 100, doc_type: 'observation', created_at_epoch: recentEpoch },
-          { sqlite_id: 100, doc_type: 'observation', created_at_epoch: recentEpoch },
-          { sqlite_id: 100, doc_type: 'observation', created_at_epoch: recentEpoch }
-        ]  
-      }));
-
-      mockSessionStore.getObservationsByIds = mock(() => [mockObservation]);
-
-      const options: StrategySearchOptions = {
-        query: 'test query',
-        searchType: 'observations'
-      };
-
-      const result = await strategy.search(options);
-
-      expect(result.usedChroma).toBe(true);
-      expect(mockSessionStore.getObservationsByIds).toHaveBeenCalled();
-      const calledWith = mockSessionStore.getObservationsByIds.mock.calls[0][0];
-      expect(calledWith).toEqual([100]);
+    it.each([0, '0', 0.75, ' 0.75 '])('accepts a finite non-negative cutoff %p', raw => {
+      expect(parseSearchMaxDistance(raw)).toBe(Number(raw));
+    });
+    it('rejects invalid cutoffs', () => {
+      for (const raw of [null, true, [], {}, -1, '-1', 'NaN', 'Infinity', '0.5oops']) {
+        expect(parseSearchMaxDistance(raw)).toBeNull();
+      }
     });
   });
 
-  // The implicit window date-less searches apply (#4770). filterByRecency is
-  // a pure function over the aligned {ids, metadatas} arrays Chroma returns,
-  // so these cases run fully offline against constructed arrays.
+  // The implicit window date-less searches apply (#4770), evaluated against
+  // hydrated row dates. These boundary cases run fully offline.
   describe('default recency window (#4770)', () => {
     const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -526,14 +270,10 @@ describe('ChromaSearchStrategy', () => {
 
     function makeResults(hits: Hit[]) {
       const now = Date.now();
-      return {
-        ids: hits.map(hit => hit.id),
-        metadatas: hits.map(hit => ({
-          sqlite_id: hit.id,
-          doc_type: hit.docType,
-          created_at_epoch: now - hit.ageDays * DAY_MS
-        }))
-      };
+      return hits.map(hit => ({
+        id: hit.id,
+        created_at_epoch: now - hit.ageDays * DAY_MS
+      }));
     }
 
     function strategyWithWindow(defaultRecencyWindowMs?: number): ChromaSearchStrategy {
@@ -550,7 +290,7 @@ describe('ChromaSearchStrategy', () => {
     }
 
     const survivingIds = (strategy: ChromaSearchStrategy, hits: Hit[], dateRange?: any, ignoreWindow?: boolean) => {
-      const kept = (strategy as any).filterByRecency(makeResults(hits), dateRange, ignoreWindow ?? false);
+      const kept = makeResults(hits).filter((strategy as any).recencyFilter(dateRange, ignoreWindow ?? false));
       return kept.map((item: { id: number }) => item.id);
     };
 

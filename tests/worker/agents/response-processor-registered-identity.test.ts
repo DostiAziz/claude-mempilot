@@ -51,7 +51,7 @@ describe('response metadata uses the registered memory identity', () => {
         await messages.next();
         const durableId = rekey ? 'deliberately-rekeyed-memory' : 'first-memory';
         if (rekey) store.updateMemorySessionId(sid, durableId);
-        const xml = kind === 'summary' ? '<summary><request>Read example</request></summary>'
+        const xml = kind === 'summary' ? '<summary><request>Read example</request><investigated>Read the example file</investigated></summary>'
           : '<observation><type>discovery</type><title>Read example</title></observation>';
         const result = await processAgentResponse(xml,
           session, dbManager, manager, { sseBroadcaster: { broadcast: event => events.push(event) } }, 10, null, 'SDK');
@@ -119,7 +119,9 @@ describe('response metadata uses the registered memory identity', () => {
       cleanup.push(() => fetch.mockRestore());
       await new GeminiProvider(db, manager).startSession(newSession);
       const registeredId = store.getSessionById(sid).memory_session_id!;
-      expect(registeredId).toStartWith('gemini-provider-change-content-');
+      // A provider switch must retain the durable identity, not rekey stored memories.
+      expect(registeredId).toBe('old-sdk-memory');
+      expect(newSession.memorySessionId).toBe(registeredId);
       expect(store.queryToolUses({ memorySessionId: registeredId }).map(row => row.id)).toEqual([receiptId!]);
       expect(store.getObservationById(observation.id)?.memory_session_id).toBe(registeredId);
       const receipt = store.getToolUsesByIds([receiptId!])[0];

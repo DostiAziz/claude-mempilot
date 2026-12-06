@@ -3,7 +3,7 @@ import { homedir } from 'os';
 import { join } from 'path';
 import type { PlatformAdapter, HookResult, NormalizedHookInput } from '../types.js';
 import { AdapterRejectedInput, isValidCwd } from './errors.js';
-import { findLastJsonlEntryBackward } from '../../shared/transcript-parser.js';
+import { contentToText, extractLastMessage, findLastJsonlEntryBackward } from '../../shared/transcript-parser.js';
 import { logger } from '../../utils/logger.js';
 import { expandHomeDirectory, extractFilePaths } from './codex-file-context.js';
 
@@ -120,7 +120,7 @@ function resolveEvent(r: AnyRecord): { event: string | undefined; inner: AnyReco
   if (r.modelOutput !== undefined || r.model_output !== undefined) return { event: 'PostInvocation', inner: r };
   if (r.terminationReason !== undefined || r.termination_reason !== undefined) return { event: 'Stop', inner: r };
   if (r.result !== undefined || r.error !== undefined) return { event: 'PostToolUse', inner: r };
-  if (r.toolCall !== undefined || r.tool_call !== undefined) return { event: 'PreToolUse', inner: r };
+  if (r.toolCall !== undefined || r.tool_call !== undefined) return { event: 'PostToolUse', inner: r };
   if (r.invocationNum !== undefined || r.invocation_num !== undefined) return { event: 'PreInvocation', inner: r };
 
   return { event: undefined, inner: r };
@@ -190,27 +190,52 @@ export const antigravityCliAdapter: PlatformAdapter = {
       ?? process.env.GEMINI_SESSION_ID
       ?? undefined;
 
-    const prompt = pick(common, 'lastUserInput', 'last_user_input') ?? pick(r, 'prompt');
+    const transcriptPath = pick(common, 'transcriptPath', 'transcript_path')
+      ?? pick(r, 'transcript_path', 'transcriptPath');
+    const transcriptPrompt = transcriptPath
+      ? unwrapAgyUserInput(extractLastMessage(transcriptPath, 'user'))
+      : '';
+    const lastUserInputRaw = pick(common, 'lastUserInput', 'last_user_input');
+    const lastUserInputPrompt = typeof lastUserInputRaw === 'string' && lastUserInputRaw.trim()
+      ? unwrapAgyUserInput(lastUserInputRaw)
+      : '';
+    const prompt = pick(r, 'prompt') ?? (lastUserInputPrompt || transcriptPrompt || undefined);
 
     // HookToolCall is {name, args}; `args` is a google.protobuf.Struct, which
     // protojson renders as a plain JSON object — usable as toolInput as-is.
     const toolCall = pick(inner, 'toolCall', 'tool_call');
     let toolName: string | undefined = (toolCall && toolCall.name) ?? pick(r, 'tool_name', 'toolName');
     let toolInput: unknown = (toolCall && toolCall.args) ?? pick(r, 'tool_input', 'toolInput');
+    const mcpCall = unwrapAgyMcpCall(toolName, toolInput);
+    if (mcpCall) ({ toolName, toolInput } = mcpCall);
+    toolInput = normalizeAgyToolInput(toolName, toolInput, cwd);
     let toolResponse: unknown = pick(r, 'tool_response', 'toolResponse');
+    const stepIdx = pick(common, 'stepIdx', 'step_idx') ?? pick(inner, 'stepIdx', 'step_idx') ?? pick(r, 'stepIdx', 'step_idx');
+    const toolUseId = toolCall ? agyToolUseId(sessionId, stepIdx) : undefined;
 
     if (event === 'PostToolUse' || event === 'AfterTool') {
       const toolResult = pick(inner, 'result');
-      const toolError = pick(inner, 'error');
-      toolResponse = toolResponse ?? {
-        ...(toolResult !== undefined ? { result: toolResult } : {}),
-        ...(toolError !== undefined ? { error: toolError } : {}),
-      };
+      const rawToolError = pick(inner, 'error');
+      const nonEmptyToolError = typeof rawToolError === 'string' && rawToolError.trim()
+        ? rawToolError
+        : (rawToolError && typeof rawToolError !== 'string' ? rawToolError : undefined);
+      if (toolResponse === undefined) {
+        if (toolResult !== undefined || nonEmptyToolError !== undefined) {
+          toolResponse = {
+            ...(toolResult !== undefined ? { result: toolResult } : {}),
+            ...(nonEmptyToolError !== undefined ? { is_error: true, error: nonEmptyToolError } : {}),
+          };
+        } else {
+          toolResponse = { status: 'completed' };
+        }
+      }
     }
 
     // A model turn is recorded as a synthetic tool call so the observation
     // pipeline sees prompt-in / response-out like it does on every platform.
-    if (event === 'PostInvocation' || event === 'AfterAgent') {
+    const isFlattenedPreInvocation = event === 'PreInvocation'
+      && pick(r, 'preInvocationHookArgs', 'pre_invocation_hook_args') === undefined;
+    if (event === 'PostInvocation' || event === 'AfterAgent' || isFlattenedPreInvocation) {
       const modelOutput = pick(inner, 'modelOutput', 'model_output')
         ?? pick(r, 'prompt_response', 'promptResponse');
       const modelThinking = pick(inner, 'modelThinking', 'model_thinking');
@@ -221,6 +246,13 @@ export const antigravityCliAdapter: PlatformAdapter = {
           response: modelOutput,
           ...(modelThinking !== undefined ? { thinking: modelThinking } : {}),
         };
+      } else if (!toolName) {
+        const response = antigravityInvocationResponse(transcriptPath);
+        if (response) {
+          toolName = 'AntigravityProvider';
+          toolInput = toolInput ?? { prompt: prompt ?? 'User Query' };
+          toolResponse = toolResponse ?? { response };
+        }
       }
     }
 
@@ -244,8 +276,8 @@ export const antigravityCliAdapter: PlatformAdapter = {
       toolName,
       toolInput,
       toolResponse,
-      transcriptPath: pick(common, 'transcriptPath', 'transcript_path')
-        ?? pick(r, 'transcript_path', 'transcriptPath'),
+      toolUseId,
+      transcriptPath,
       model: pick(common, 'modelName', 'model_name'),
       hostEvent: event,
     };
@@ -307,6 +339,65 @@ export const antigravityCliAdapter: PlatformAdapter = {
     }
   }
 };
+
+// `agy` wraps the real user message in <USER_REQUEST>...</USER_REQUEST> and
+// appends injected <ADDITIONAL_METADATA> (local time) and <USER_SETTINGS_CHANGE>
+// (model switches) blocks. Keep only the genuine request text.
+function unwrapAgyUserInput(text: string): string {
+  const match = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+  if (match) return match[1].trim();
+  return text
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
+    .trim();
+}
+
+function normalizeAgyToolInput(toolName: string | undefined, toolInput: unknown, cwd: string): unknown {
+  if (!toolName || !toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) {
+    return toolInput;
+  }
+  const input = toolInput as Record<string, unknown>;
+  if (toolName === 'read_file' || toolName === 'view_file' || toolName === 'edit_file' || toolName === 'write_file') {
+    const filePath = unwrapArgString(input.file_path ?? input.Path ?? input.path);
+    if (filePath && input.file_path !== filePath) {
+      return { ...input, file_path: filePath };
+    }
+    return input;
+  }
+  if (toolName === 'run_command') {
+    const command = unwrapArgString(input.command ?? input.CommandLine);
+    if (!command) return input;
+    const filePaths = extractFilePaths('Bash', { command }, cwd);
+    return {
+      ...input,
+      command,
+      ...(filePaths.length > 0 ? { filePaths } : {}),
+    };
+  }
+  return input;
+}
+
+// agy reports every MCP call as one built-in tool, `call_mcp_tool`, with args
+// { ServerName, ToolName, Arguments } (captured from agy 1.4.9, #5093). Name it
+// the way Claude Code and Codex name MCP tools, mcp__<server>__<tool>, with the
+// tool's own arguments, so the work-state, memory-retrieval and save_memory
+// handling all see the tool that really ran. Any other shape is kept as sent.
+function unwrapAgyMcpCall(toolName: string | undefined, toolInput: unknown): { toolName: string; toolInput: unknown } | null {
+  if (toolName !== 'call_mcp_tool' || !toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) return null;
+  const { ServerName: server, ToolName: tool, Arguments: args } = toolInput as Record<string, unknown>;
+  if (typeof server !== 'string' || !server.trim() || typeof tool !== 'string' || !tool.trim()) return null;
+  return { toolName: `mcp__${server.trim()}__${tool.trim()}`, toolInput: args ?? {} };
+}
+
+// agy sends no tool-call id. Its stepIdx is shared by a step's PreToolUse and
+// PostToolUse and keeps counting across the turns of a conversation, so
+// conversation + step names one tool call: a replayed hook updates the same
+// tool_uses row instead of being skipped for lack of an id.
+function agyToolUseId(conversationId: unknown, stepIdx: unknown): string | undefined {
+  if (typeof conversationId !== 'string' || !conversationId) return undefined;
+  if (typeof stepIdx !== 'number' || !Number.isInteger(stepIdx) || stepIdx < 0) return undefined;
+  return `${conversationId}-step-${stepIdx}`;
+}
 
 function unwrapArgString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -377,6 +468,24 @@ export function inspectAntigravityTurn(
   }
 }
 
+// agy fires PostInvocation after EVERY model call of a turn, including the
+// steps that only call tools. What the call said is the text of the newest
+// PLANNER_RESPONSE, read only back to the newest USER_INPUT: a tool-only step
+// has no text, and an older turn's reply is not this call's, so both give ''
+// (#5665).
+function antigravityInvocationResponse(transcriptPath: string | undefined): string {
+  if (!transcriptPath) return '';
+  const text = findLastJsonlEntryBackward<string>(transcriptPath, (node) => {
+    if (node?.type === 'USER_INPUT') return '';
+    if (node?.type === 'PLANNER_RESPONSE') return contentToText(node.content) ?? '';
+    return undefined;
+  });
+  return text?.trim() ? text : '';
+}
+
+// Session-init input for an agy PreInvocation. A new user turn keeps the
+// prompt (as `submittedPrompt`); a follow-up call gets `submittedPrompt: null`,
+// session-init's "not a user turn", plus the files its tool step read.
 export function resolveAntigravityPreInvocation(
   input: NormalizedHookInput,
   homeDirectory: string = homedir(),

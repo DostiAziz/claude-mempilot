@@ -21,6 +21,7 @@ export const ruleTaskName = (ruleId) => `${RULE_TASK_PREFIX}${ruleId}`;
 
 const text = (value) => typeof value === 'string' ? value.trim() : '';
 const count = (value) => typeof value === 'number' && Number.isFinite(value) ? value : null;
+const quoteCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const shortQuote = (quote) => quote.length > MAX_QUOTE_CHARS ? `${quote.slice(0, MAX_QUOTE_CHARS - 1)}…` : quote;
 
 /** "YYYY-MM-DD HH:MM | quote" lines, the same format owner-goals uses for evidence. */
@@ -70,9 +71,13 @@ export function buildRules(state, ledger) {
   const rules = new Map(suggestionsFromStory(ledger?.story).map((rule) => [rule.ruleId, rule]));
   // Every row saves the whole rule. Two computers with different home folders save under different
   // projects, so after sync one rule can sit in several lists: apply them oldest first, the latest wins.
+  // Events are newest first in canonical write order. Local row IDs only identify each task's
+  // latest event; their allocation order changes when another device's rows arrive through sync.
+  const writeOrder = new Map((state.events ?? []).map((event, index) => [event.id, index]));
   const ruleTasks = state.lists.filter((list) => isMyRulesList(list.name)).flatMap((list) => list.tasks)
     .filter((task) => task.name.startsWith(RULE_TASK_PREFIX))
-    .sort((a, b) => (a.updatedAtEpoch ?? 0) - (b.updatedAtEpoch ?? 0) || (a.latestEntryId ?? 0) - (b.latestEntryId ?? 0));
+    .sort((a, b) => (a.updatedAtEpoch ?? 0) - (b.updatedAtEpoch ?? 0)
+      || (writeOrder.get(b.latestEntryId) ?? 0) - (writeOrder.get(a.latestEntryId) ?? 0));
   for (const task of ruleTasks) {
     const fields = task.fields;
     const ruleId = text(fields.rule_id) || task.name.slice(RULE_TASK_PREFIX.length);
@@ -82,6 +87,7 @@ export function buildRules(state, ledger) {
     };
     const scopeTier = RULE_SCOPE_TIERS.includes(fields.scope_tier) ? fields.scope_tier : base.scopeTier;
     const savedQuotes = parseQuoteLines(fields.quotes, base.kind);
+    const quotesTotal = quoteCount(fields.quotes_total);
     rules.set(ruleId, {
       ...base,
       scopeTier,
@@ -93,7 +99,11 @@ export function buildRules(state, ledger) {
       source: text(fields.source) || base.source,
       timesSeen: count(fields.times_seen) ?? base.timesSeen,
       latestAt: text(fields.latest_at) || base.latestAt,
-      quotes: savedQuotes.length ? savedQuotes : base.quotes,
+      quotes: savedQuotes.length && !(quotesTotal > savedQuotes.length && base.quotes.length > savedQuotes.length)
+        ? savedQuotes : base.quotes,
+      // The local story may still supply quotes that did not fit in the synced row.
+      quotesTotal: quotesTotal ?? (savedQuotes.length || base.quotes.length),
+      quotesOmitted: quotesTotal === null ? 0 : Math.max(0, quotesTotal - savedQuotes.length),
       replacedBy: text(fields.replaced_by) || null,
       replacedAt: text(fields.replaced_at) || null,
       savedAt: task.updatedAt,
@@ -130,10 +140,35 @@ export function ruleRowFields(rule) {
   };
   // Keep within one work-state write: drop quotes one at a time until it fits.
   let quotes = (rule.quotes ?? []).slice(0, MAX_QUOTES);
+  // Preserve the known total when a device can only re-save the surviving quotes.
+  // Complete saves need no extra field; the count is included in the budget when evidence is omitted.
+  const quotesTotal = Math.max(rule.quotes?.length ?? 0, quoteCount(rule.quotesTotal) ?? 0);
+  if (quotesTotal > quotes.length) fields.quotes_total = quotesTotal;
   while (JSON.stringify(fields).length > 2000 && quotes.length) {
     quotes = quotes.slice(0, -1);
     fields.quotes = quoteLines(quotes);
+    fields.quotes_total = quotesTotal;
   }
+  if (JSON.stringify(fields).length > 2000) throw new RangeError('This rule is too long to save. Shorten it.');
+  return fields;
+}
+
+/**
+ * The row that puts a learned rule back in Suggestions (My Rules' restore-suggestion: Undo on Dismissed, Undo of a
+ * decision): the rule as its saved row has it (its words, when, scope and source), learned and suggested again, so it
+ * comes back with its words even when the story no longer lists it (the story step and owner-goals are told to leave a
+ * rejected rule out). Only its evidence is cleared (count, latest time, quotes and their total): a story preference
+ * with the same id supplies them again (buildRules); without one it reads as said once, with no quotes.
+ */
+export function restoredSuggestionRowFields(rule) {
+  const fields = {
+    task: ruleTaskName(rule.ruleId), rule_id: rule.ruleId,
+    scope_tier: rule.scopeTier, scope_name: rule.scopeTier === 'everywhere' ? 'Everywhere' : rule.scopeName,
+    when: rule.when ?? '', then: rule.then, set_by: 'learned', status: 'suggested', source: rule.source,
+    replaced_by: rule.replacedBy ?? null, replaced_at: rule.replacedAt ?? null,
+    times_seen: null, latest_at: null, quotes: null, quotes_total: null,
+  };
+  // One work-state write is at most 2000 characters of JSON (WorkStateRoutes), as ruleRowFields keeps it.
   if (JSON.stringify(fields).length > 2000) throw new RangeError('This rule is too long to save. Shorten it.');
   return fields;
 }
@@ -148,8 +183,12 @@ function strength(rule, now) {
 const SET_BY_ORDER = { owner: 0, approved: 1 };
 const lowerFirst = (value) => value.charAt(0).toLowerCase() + value.slice(1);
 
-/** Rules the owner set or approved that are on, as the Markdown file Claude Code imports. */
-export function renderRulesFile(rules, now = Date.now()) {
+/**
+ * Rules the owner set or approved that are on, as the Markdown file Claude Code imports.
+ * `importLine` (the RULES-AND-TOOLS.md import) goes last, so the rules and how to use
+ * claude-mem's tools arrive together through the one line in the user's CLAUDE.md.
+ */
+export function renderRulesFile(rules, now = Date.now(), { importLine } = {}) {
   const loaded = rules.filter((rule) => rule.status === 'on' && (rule.setBy === 'owner' || rule.setBy === 'approved'));
   const scopes = new Map();
   for (const rule of loaded) {
@@ -164,5 +203,6 @@ export function renderRulesFile(rules, now = Date.now()) {
     scope.rules.sort((a, b) => SET_BY_ORDER[a.setBy] - SET_BY_ORDER[b.setBy] || strength(b, now) - strength(a, now));
     for (const rule of scope.rules) lines.push(rule.when ? `- When ${rule.when}: ${lowerFirst(rule.then)}` : `- ${rule.then}`);
   }
+  if (importLine) lines.push('', importLine);
   return { markdown: `${lines.join('\n')}\n`, approvedCount: loaded.length };
 }

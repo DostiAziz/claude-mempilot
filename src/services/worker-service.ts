@@ -1,3 +1,13 @@
+/**
+ * The worker: the small local service that stores and serves memory.
+ *
+ * Hooks send it each tool call your agent makes. It runs the observer, which
+ * turns that activity into observations and session summaries, keeps them in
+ * SQLite (with Chroma for semantic search), and serves the viewer, search and
+ * session-start context over HTTP on CLAUDE_MEM_WORKER_PORT. `main()` at the
+ * bottom is the process entry point; `ensureWorkerStarted` is how callers
+ * bring it up on demand.
+ */
 
 import path from 'path';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
@@ -6,18 +16,28 @@ import { pathToFileURL } from 'url';
 import type { Database } from 'bun:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { formatHostForUrl, getWorkerPort, getWorkerHost, fetchWithTimeout, resolveWorkerScriptPath } from '../shared/worker-utils.js';
+import { buildWorkerUrl, getWorkerPort, getWorkerHost, fetchWithTimeout, isWorkerScriptOutsideRoot, workerHttpRequest, resolvePluginRoot, resolveWorkerScriptPath } from '../shared/worker-utils.js';
+import { InvalidWorkerUrlError, normalizeWorkerBaseUrl } from '../shared/worker-url.js';
+import { InvalidWorkerPortError } from '../shared/install-port.js';
 import { getCurrentWorkerPid, verifyRestartedWorker } from './restart-verify.js';
 import { runShutdownSequence, WORKER_GRACEFUL_SHUTDOWN_DEADLINE_BASE_MS, type WorkerShutdownReason } from './worker-shutdown.js';
-import { DATA_DIR, DB_PATH, USER_SETTINGS_PATH, ensureDir, paths } from '../shared/paths.js';
+import { DATA_DIR, DB_PATH, USER_SETTINGS_PATH, ensurePrivateDir, paths } from '../shared/paths.js';
 import { HookSpool, migrateLegacySessionEndReplay } from '../shared/hook-spool.js';
 import { HookSpoolDrainer, hookSpoolConsumedMarkers } from './worker/hook-spool-drain.js';
 import { pruneOldLogs } from './worker/log-retention.js';
+import { initializeDatabaseWithBusyRetry } from './worker/db-init-retry.js';
+import {
+  PLUGIN_CACHE_PRUNE_FIRST_DELAY_MS,
+  PLUGIN_CACHE_PRUNE_INTERVAL_MS,
+  pruneSupersededPluginCache,
+} from '../npx-cli/utils/prune-cache.js';
 import { parseRetentionDays } from '../shared/retention-days.js';
 import { HookSpoolRoutes } from './worker/http/routes/HookSpoolRoutes.js';
 import { HOOK_TIMEOUTS } from '../shared/hook-constants.js';
 import { getUptimeSeconds } from '../shared/uptime.js';
 import { SettingsDefaultsManager } from '../shared/SettingsDefaultsManager.js';
+import { readLocalApiToken } from '../shared/hook-settings.js';
+import { readLegacyTvToken, resolveWorkerBindHost, warnOnPlainHttpRemoteTokenHost } from './worker/worker-bind-host.js';
 import { describeObserverAuthMethod } from './worker/observer-auth-method.js';
 import { logger } from '../utils/logger.js';
 import { isHookStdoutClosed } from '../shared/hook-io.js';
@@ -27,24 +47,48 @@ import { openConfiguredSqliteDatabase } from './sqlite/connection.js';
 import { configureSupervisorSignalHandlers, getSupervisor, startSupervisor } from '../supervisor/index.js';
 import { sanitizeEnv } from '../supervisor/env-sanitizer.js';
 import { ProviderRegistry } from '../shared/ProviderRegistry.js';
-import { setRegistryDegradedReporter } from '../supervisor/process-registry.js';
+import { isPidAlive, setRegistryDegradedReporter } from '../supervisor/process-registry.js';
 
 import { ensureWorkerStarted as ensureWorkerStartedShared, getLastWorkerBootFailure, type WorkerStartResult } from './worker-spawner.js';
 import { acquireSpawnLock, releaseSpawnLock } from '../shared/worker-spawn-gate.js';
-import { snapshotDependencyHealth, type DependencyHealthSnapshot } from '../shared/dependency-health.js';
+import { dependencyStatusLabels, snapshotDependencyHealth, type DependencyHealthSnapshot } from '../shared/dependency-health.js';
 import { captureEvent, captureException, shutdownTelemetry, enableExceptionAutocaptureForWorker } from './telemetry/telemetry.js';
+import { workerFeature } from './telemetry/usage.js';
 import { telemetryBuffer } from './telemetry/buffer.js';
 import { collectInstallStats } from './telemetry/install-stats.js';
 import { runHistoricalBackfill } from './telemetry/backfill.js';
 import { runWorkerDependencyPreflight } from './worker/dependency-preflight.js';
 import { provisionTreeSitterCliForPluginRoot } from './worker/tree-sitter-cli-provisioning.js';
-import { IdleExitMonitor, MIN_IDLE_EXIT_MS, parseIdleExitMs } from './worker/idle-exit-monitor.js';
+import { IdleExitMonitor, idleExitWindowMs, parseIdleExitMs } from './worker/idle-exit-monitor.js';
 import { isWorkerAutostartDisabled } from '../shared/worker-autostart.js';
+import {
+  AUTO_UPDATE_FIRST_TICK_DELAY_MS,
+  AUTO_UPDATE_TICK_INTERVAL_MS,
+  fetchJsonWithTimeout,
+  isWorkerQuietBySignals,
+  logFailedAutoUpdateTick,
+  runAutoUpdateCheck,
+  writeClaudeCodeKnownMarketplacesUnlessReadOnly,
+  type AutoUpdateCheckDeps,
+  type AutoUpdateOncePerBootLogKey,
+} from './auto-update/auto-update-check.js';
+import { readAutoUpdateState, resolveAutoUpdateFailuresOnWorkerReady, writeAutoUpdateState } from './auto-update/auto-update-state.js';
+import { productionAutoUpdateSwitchReaders } from './auto-update/auto-update-switch-readers.js';
+import {
+  AUTO_UPDATE_APPLY_COMMAND,
+  findNpxForTheInstaller,
+  launchAutoUpdateSupervisor,
+  productionAutoUpdateLaunchDeps,
+  runAutoUpdateApplyCli,
+  workerInterruptedAttemptReader,
+} from './auto-update/auto-update-launch.js';
+import { knownMarketplacesPath } from '../npx-cli/utils/paths.js';
 
 export { isPluginDisabledInClaudeSettings } from '../shared/plugin-state.js';
 import { isPluginDisabledInClaudeSettings } from '../shared/plugin-state.js';
 import { resolveRuntimeContext } from './hooks/runtime-selector.js';
 import { MediaError } from '../shared/media-contract.js';
+import { BUN_NO_AUTO_INSTALL_FLAG } from '../shared/bun-auto-install.js';
 
 declare const __DEFAULT_PACKAGE_VERSION__: string;
 declare const __CMEM_MEDIA_STANDALONE__: boolean;
@@ -57,14 +101,7 @@ const packageVersion = typeof __DEFAULT_PACKAGE_VERSION__ !== 'undefined' ? __DE
 export const WORKER_BOOT_FAILED_EXIT_CODE = 78;
 
 /** Subcommands that read or write the caller's project, so they run in its directory (#4628). */
-export const COMMANDS_THAT_ACT_ON_CALLER_PROJECT: ReadonlySet<string> = new Set(['generate', 'clean', 'adopt', 'memory', 'cursor']);
-
-// The bind must happen within this window. server.listen() is the first ref'd
-// handle in the boot path, so a stall before it lets the event loop empty and
-// the process exit 0 with no trace. A ref'd watchdog holds the loop open and
-// exits loudly if the bind never lands. 60s clears the slowest healthy Windows
-// cold boot with margin (the spawner's own readiness wait is 30s).
-const BOOT_BIND_DEADLINE_MS = 60_000;
+export const COMMANDS_THAT_ACT_ON_CALLER_PROJECT: ReadonlySet<string> = new Set(['generate', 'clean', 'adopt', 'memory', 'cursor', 'grok', 'aider']);
 
 import {
   writePidFile,
@@ -76,7 +113,8 @@ import {
   verifyWorkerPidFileOwnership,
   spawnDaemon,
   touchPidFile,
-  pinDaemonWorkingDirectory
+  pinDaemonWorkingDirectory,
+  WORKER_BOOT_BIND_DEADLINE_MS
 } from './infrastructure/ProcessManager.js';
 import { runOneTimeV12_4_3Cleanup } from './infrastructure/CleanupV12_4_3.js';
 import { scheduleOneTimeFtsBloatReclaim } from './infrastructure/FtsMaintenance.js';
@@ -96,7 +134,7 @@ import { runProjectMergeCommand } from './infrastructure/ProjectMerge.js';
 
 import { Server } from './server/Server.js';
 import { InitPhaseTracker } from './server/init-phase.js';
-import { buildWorkerOriginPolicy } from './worker/http/middleware.js';
+import { buildWorkerOriginPolicy, uiStaticPaths } from './worker/http/middleware.js';
 import { BetterAuthRoutes } from '../server/auth/BetterAuthRoutes.js';
 import {
   createServerApiKey,
@@ -110,17 +148,39 @@ import { ServerV1Routes } from '../server/routes/v1/ServerV1Routes.js';
 import {
   handleCursorCommand
 } from './integrations/CursorHooksInstaller.js';
+import { handleGrokCommand } from './integrations/GrokBuildInstaller.js';
 import {
   handleKimiCommand
 } from './integrations/KimiHooksInstaller.js';
 import {
-  handleAntigravityCliCommand
+  handleAiderCommand
+} from './integrations/AiderInstaller.js';
+import {
+  handleDevinCommand
+} from './integrations/DevinHooksInstaller.js';
+import {
+  handleZCodeCommand
+} from './integrations/ZCodeHooksInstaller.js';
+import {
+  handleMCodeCommand
+} from './integrations/MCodeHooksInstaller.js';
+import {
+  handleMuseCodeCommand
+} from './integrations/MuseCodeHooksInstaller.js';
+import {
+  handleAtomCodeCommand
+} from './integrations/AtomCodeHooksInstaller.js';
+import {
+  handleAntigravityCliCommand,
+  healStaleAntigravityHooksConfig
 } from './integrations/AntigravityCliHooksInstaller.js';
-import { notifyGrokBotIndex, watchGrokBotIndexSettings } from './integrations/GrokBotIndexWriter.js';
+import { handleGeminiCommand } from './integrations/GeminiHooksInstaller.js';
+import { notifyGrokBotIndex, watchGrokBotIndexChanges, stopGrokBotIndexChanges } from './integrations/GrokBotIndexWriter.js';
 
 import { DatabaseManager } from './worker/DatabaseManager.js';
 import { SessionManager } from './worker/SessionManager.js';
 import { SSEBroadcaster } from './worker/SSEBroadcaster.js';
+import { MemoryFeedInvalidation } from './worker/MemoryFeedInvalidation.js';
 import { ClaudeProvider, classifyClaudeError } from './worker/ClaudeProvider.js';
 import type { WorkerRef } from './worker/agents/types.js';
 import { GeminiProvider, classifyGeminiError } from './worker/GeminiProvider.js';
@@ -134,28 +194,34 @@ import { ClassifiedProviderError, isClassified, type ProviderErrorClass } from '
 import { PaginationHelper } from './worker/PaginationHelper.js';
 import { SettingsManager } from './worker/SettingsManager.js';
 import { SearchManager } from './worker/SearchManager.js';
-import { parseSearchRecencyWindowMs, SEARCH_CONSTANTS } from './worker/search/types.js';
+import { parseSearchMaxDistance, parseSearchRecencyWindowMs, SEARCH_CONSTANTS } from './worker/search/types.js';
 import { FormattingService } from './worker/FormattingService.js';
 import { TimelineService } from './worker/TimelineService.js';
 import { SessionEventBroadcaster } from './worker/events/SessionEventBroadcaster.js';
 import { SessionCompletionHandler } from './worker/session/SessionCompletionHandler.js';
-import { setIngestContext, attachIngestGeneratorStarter, transcriptCheckpointGate } from './worker/http/shared.js';
+import { startDeliverableReviewMaintenance } from './work-view/automatic-deliverable-reviews.js';
+import { setIngestContext, attachIngestGeneratorStarter } from './worker/http/shared.js';
 import { DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, expandHomePath, scopeNativeHookBackedCodexWatches, loadTranscriptWatchConfig } from './transcripts/config.js';
 import { TranscriptWatcher } from './transcripts/watcher.js';
 import { runMemoryCommand } from './memory/cli.js';
 import { SyncApply } from './sync/SyncApply.js';
 import { ContextCacheService } from './worker/ContextCacheService.js';
 import { getContextReadWorker, closeContextReadWorker } from './context/ContextReadWorkerClient.js';
+import { DeepSearchClient } from './deep-search/DeepSearchClient.js';
 import { emitContextInvalidation } from '../shared/context-invalidation.js';
-import { SyncClient } from './sync/SyncClient.js';
+import { SyncClient, keepPullingOptions } from './sync/SyncClient.js';
 
 import { ViewerRoutes } from './worker/http/routes/ViewerRoutes.js';
 import { SetupScan } from './prompt-import/setup-scan.js';
 import { AGENT_WRITTEN_PROMPTS_FILE, writeJsonAtomic } from './work-view/request-groups.mjs';
+import { SharedWorkSync } from './work-view/SharedWorkSync.js';
 import { HistoryImport } from './setup/history-import.js';
 import { cmemProOrigin } from '../shared/cmem-gateway.js';
 import { Database as BunDatabase } from 'bun:sqlite';
 import { WorkViewRoutes } from './worker/http/routes/WorkViewRoutes.js';
+import { ReviewStackRoutes } from './worker/http/routes/ReviewStackRoutes.js';
+import { ConversationContinuationRunner } from './work-view/conversation-continuation-runner.js';
+import { detectUsableAgent } from './agent-runner/detect.js';
 import { SessionRoutes } from './worker/http/routes/SessionRoutes.js';
 import { DataRoutes } from './worker/http/routes/DataRoutes.js';
 import { MediaRoutes } from './worker/http/routes/MediaRoutes.js';
@@ -164,6 +230,7 @@ import { WorkStateRoutes } from './worker/http/routes/WorkStateRoutes.js';
 import { SearchRoutes } from './worker/http/routes/SearchRoutes.js';
 import { SettingsRoutes } from './worker/http/routes/SettingsRoutes.js';
 import { LogsRoutes } from './worker/http/routes/LogsRoutes.js';
+import { MessagesTelemetryRoutes } from './worker/http/routes/MessagesTelemetryRoutes.js';
 import { MemoryRoutes } from './worker/http/routes/MemoryRoutes.js';
 import { MemoryFileWatcher } from './memory/file-watcher.js';
 import { parseMemoryWatchRoots } from './memory/config.js';
@@ -173,13 +240,17 @@ import { DedupRoutes } from './worker/http/routes/DedupRoutes.js';
 import { CorpusRoutes } from './worker/http/routes/CorpusRoutes.js';
 import { ChromaRoutes } from './worker/http/routes/ChromaRoutes.js';
 import { CloudSyncRoutes } from './worker/http/routes/CloudSyncRoutes.js';
+import { SyncRecoveryRoutes } from './worker/http/routes/SyncRecoveryRoutes.js';
+import { ViewerSyncService, ViewerActivity } from './sync/ViewerSyncService.js';
 import { TeamBrainRoutes } from './worker/http/routes/TeamBrainRoutes.js';
 import { BackupRoutes } from './worker/http/routes/BackupRoutes.js';
 import { applyPendingRestore } from './backup/restore-swap.js';
+import { restoreCatchUpScope } from './sync/restore-catch-up.js';
 
 import { CorpusStore } from './worker/knowledge/CorpusStore.js';
 import { CorpusBuilder } from './worker/knowledge/CorpusBuilder.js';
-import { KnowledgeAgent } from './worker/knowledge/KnowledgeAgent.js';
+import { createCorpusAgent } from './worker/knowledge/CorpusAgent.js';
+import { cliFlagValue } from '../shared/cli-flag-value.js';
 
 export interface StatusOutput {
   continue: true;
@@ -237,7 +308,7 @@ const CLEAN_SHUTDOWN_SENTINEL_PATH = path.join(DATA_DIR, '.worker-clean-shutdown
 
 function writeCleanShutdownSentinel(): void {
   try {
-    ensureDir(DATA_DIR);
+    ensurePrivateDir(DATA_DIR);
     writeFileSync(CLEAN_SHUTDOWN_SENTINEL_PATH, new Date().toISOString());
   } catch (error: unknown) {
     // [ANTI-PATTERN IGNORED]: sentinel is best-effort crash-detection metadata; a failed write must not abort graceful shutdown. Logged at warn with path; worst case the next boot reports 'crash' instead of 'clean'.
@@ -279,14 +350,15 @@ function readAndClearCleanShutdownSentinel(): string | null {
 }
 
 export class WorkerService implements WorkerRef {
+  private readonly deepSearchClient = new DeepSearchClient(DB_PATH);
   private server: Server;
   private startTime: number = Date.now();
   // Crash detection (worker_started telemetry): derived once at startup from
   // the previous run's stale PID file + the clean-shutdown sentinel.
   private previousShutdown: 'clean' | 'crash' | 'unknown' = 'unknown';
   private previousUptimeSeconds: number | null = null;
-  // Observation TV shared secret, resolved once in the constructor. Empty = off.
-  private tvToken: string = '';
+  // Whether the local API token guard is mounted, resolved once in the constructor.
+  private localApiTokenEnabled: boolean = false;
   private mcpClient: Client;
 
   private mcpReady: boolean = false;
@@ -297,12 +369,16 @@ export class WorkerService implements WorkerRef {
   private bootWatchdog: ReturnType<typeof setTimeout> | null = null;
   private pendingSessionResumeTimer: ReturnType<typeof setInterval> | null = null;
   private logRetentionTimer: ReturnType<typeof setTimeout> | null = null;
+  private pluginCachePruneTimer: ReturnType<typeof setTimeout> | null = null;
+  private pluginCachePruneInFlight = false;
+  private autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly hookSpool = new HookSpool();
   private readonly hookSpoolDrainer = new HookSpoolDrainer(this.hookSpool);
 
   private dbManager: DatabaseManager;
   private sessionManager: SessionManager;
   public sseBroadcaster: SSEBroadcaster;
+  private readonly memoryFeedInvalidation: MemoryFeedInvalidation;
   private sdkAgent: ClaudeProvider;
   private geminiAgent: GeminiProvider;
   private openRouterAgent: OpenRouterProvider;
@@ -316,12 +392,29 @@ export class WorkerService implements WorkerRef {
   private corpusStore: CorpusStore;
 
   private searchRoutes: SearchRoutes | null = null;
+  private corpusRoutes: CorpusRoutes | null = null;
   private workViewRoutes: WorkViewRoutes | null = null;
+  /**
+   * My Work's turns and opens, once the database is ready. Kept apart from workViewRoutes, which shutdown drops at its
+   * first step: the shutdown waits for these commands after that, and force-stops any still running before it exits.
+   */
+  private conversationContinuationRunner: ConversationContinuationRunner | null = null;
+  private stopDeliverableReviewMaintenance?: () => void;
+  private sharedWorkSync: SharedWorkSync | null = null;
 
   private chromaMcpManager: ChromaMcpManager | null = null;
   private transcriptWatcher: TranscriptWatcher | null = null;
   private memoryFileWatcher: MemoryFileWatcher | null = null;
   private syncClient: SyncClient | null = null;
+  private readonly viewerActivity = new ViewerActivity(active => this.syncClient?.setViewerActive(active));
+  private readonly viewerSync = new ViewerSyncService({
+    cloud: () => this.dbManager.getCloudSync(), pull: () => this.syncClient,
+    hasViewers: () => this.viewerEventStreamClientCount() > 0,
+    onChange: sync => {
+      this.sseBroadcaster.broadcast({ type: 'sync_status', sync });
+      this.workViewRoutes?.publishSyncStatus(sync);
+    },
+  });
   private contextCacheService: ContextCacheService | null = null;
   private idleExitMonitor: IdleExitMonitor | null = null;
   private initializationComplete: Promise<void>;
@@ -345,6 +438,8 @@ export class WorkerService implements WorkerRef {
     this.dbManager = new DatabaseManager();
     this.sessionManager = new SessionManager(this.dbManager);
     this.sseBroadcaster = new SSEBroadcaster();
+    this.memoryFeedInvalidation = new MemoryFeedInvalidation(this.sseBroadcaster);
+    this.memoryFeedInvalidation.start();
     this.sdkAgent = new ClaudeProvider(this.dbManager, this.sessionManager);
     this.geminiAgent = new GeminiProvider(this.dbManager, this.sessionManager);
     this.openRouterAgent = new OpenRouterProvider(this.dbManager, this.sessionManager);
@@ -366,6 +461,7 @@ export class WorkerService implements WorkerRef {
       sessionManager: this.sessionManager,
       dbManager: this.dbManager,
       eventBroadcaster: this.sessionEventBroadcaster,
+      notifyReviewStackChanged: () => this.notifyReviewStackChanged(),
     });
 
     this.sessionManager.setOnPendingMutate(() => this.broadcastProcessingStatus());
@@ -375,17 +471,11 @@ export class WorkerService implements WorkerRef {
       version: packageVersion
     }, { capabilities: {} });
 
-    // Observation TV remote broadcast secret. Must be read from settings.json —
-    // SettingsDefaultsManager.get() only consults process.env and DEFAULTS, so a
-    // token written to ~/.claude-mem/settings.json would be invisible to it.
-    // Whitespace-only is OFF, not a secret equal to a space.
-    // RESOLUTION POINT: the token is the single switch. It is passed to the
-    // Server below as `remoteReadOnly`, and only when it is non-empty — so a
-    // token-less install constructs an options object identical to today's and
-    // the read-only guard is never mounted.
     const workerSettings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const tvToken = (workerSettings.CLAUDE_MEM_TV_TOKEN ?? '').trim();
-    this.tvToken = tvToken;
+    // Local API token (#5141): file-only, so the environment cannot switch the mode.
+    // Read once at boot; restart to change.
+    const localApiToken = readLocalApiToken();
+    this.localApiTokenEnabled = localApiToken !== '';
 
     this.server = new Server({
       getInitializationComplete: () => this.initializationCompleteFlag,
@@ -415,13 +505,15 @@ export class WorkerService implements WorkerRef {
       preBodyParserRoutes: [
         new BetterAuthRoutes(() => this.dbManager.getConnection()),
       ],
-      ...(tvToken ? { remoteReadOnly: { getToken: () => tvToken } } : {}),
+      ...(localApiToken ? { localApiToken: { getToken: () => localApiToken, openStaticPaths: uiStaticPaths() } } : {}),
       // Browser access: same-host and CLAUDE_MEM_ALLOWED_ORIGINS for CORS, plus
       // the DNS-rebinding Host check. Read once at boot; restart to change it.
       originPolicy: buildWorkerOriginPolicy(workerSettings),
     });
 
     this.registerRoutes();
+    // The terminal 404 and error handlers are installed by initializeBackground(),
+    // after the routes it registers late (search, Work View, sync, backups).
 
     this.registerSignalHandlers();
   }
@@ -476,12 +568,12 @@ export class WorkerService implements WorkerRef {
       });
       return;
     }
-    let idleExitMs = configuredIdleExitMs;
-    if (idleExitMs < MIN_IDLE_EXIT_MS) {
+    // The window raised to its minimum (idle-exit-monitor.ts idleExitWindowMs).
+    const idleExitMs = idleExitWindowMs(settings.CLAUDE_MEM_IDLE_EXIT_SEC);
+    if (idleExitMs > configuredIdleExitMs) {
       logger.warn('SYSTEM', 'CLAUDE_MEM_IDLE_EXIT_SEC is below the 60 s minimum; using 60', {
         value: settings.CLAUDE_MEM_IDLE_EXIT_SEC,
       });
-      idleExitMs = MIN_IDLE_EXIT_MS;
     }
 
     this.idleExitMonitor = new IdleExitMonitor({
@@ -490,7 +582,7 @@ export class WorkerService implements WorkerRef {
       getQueueDepth: () => this.sessionManager.getTotalQueueDepth(),
       getLastRequestAt: () => this.server.getLastRequestAt(),
       getInFlightRequestCount: () => this.server.getInFlightRequestCount(),
-      getViewerClientCount: () => this.sseBroadcaster.getClientCount() + (this.workViewRoutes?.getClientCount() ?? 0),
+      getViewerClientCount: () => this.viewerEventStreamClientCount(),
       getLastAiInteractionAt: () => this.lastAiInteraction?.timestamp ?? null,
       onIdle: () => {
         // The sequence never exits the process for non-restart reasons —
@@ -504,6 +596,15 @@ export class WorkerService implements WorkerRef {
     });
     this.idleExitMonitor.start();
     logger.info('SYSTEM', 'Idle exit enabled', { idleExitSec: idleExitMs / 1000 });
+  }
+
+  /**
+   * Viewer and My Work tabs connected to their event streams. Viewer sync,
+   * the idle-exit monitor and the auto-update quiet check all read this one
+   * count. My Work's routes are null before they mount and after shutdown.
+   */
+  private viewerEventStreamClientCount(): number {
+    return this.sseBroadcaster.getClientCount() + (this.workViewRoutes?.getClientCount() ?? 0);
   }
 
   /**
@@ -582,7 +683,268 @@ export class WorkerService implements WorkerRef {
     }
   }
 
+  /**
+   * Claude Code's marketplace update drops each release into its own folder
+   * under the plugin cache and leaves the old ones there (#5681). The
+   * installer only prunes when it copies a version itself (#4105), and a
+   * worker that stays up never goes through that copy. Sweep once boot has
+   * settled, then hourly. The folder this process is running from is kept,
+   * and so is any folder an open Claude Code session is still loaded from
+   * (#5970).
+   */
+  private startPluginCachePrune(): void {
+    if (this.pluginCachePruneTimer != null || this.isShuttingDown) return;
+    const sweep = (): void => {
+      if (this.pluginCachePruneInFlight || this.isShuttingDown) return;
+      this.pluginCachePruneInFlight = true;
+      void pruneSupersededPluginCache({
+        runningScriptPath: __dirname,
+        additionalProtectedVersions: [packageVersion],
+      }).then(result => {
+        // One info line per removed folder: who pruned it (this worker's PID
+        // and version), what it protected, the plan's reason and the
+        // `.in_use` verdicts that failed to keep it. A removal that costs a
+        // live session its hooks must be attributable from the log alone
+        // (#6349).
+        const sweeper = { source: 'worker-sweep', workerPid: process.pid, workerVersion: packageVersion };
+        for (const version of result.removed) {
+          logger.info('SYSTEM', `Pruned stale plugin cache version ${version}`, {
+            ...sweeper,
+            version,
+            reason: result.pruneReasons[version],
+            rejectedHostRecords: result.rejectedHostRecords.filter(record => record.version === version),
+            ...result.protection,
+          });
+        }
+        // The process-name override keeps a folder that a start-time mismatch
+        // would have condemned. Log each, so the override never hides the
+        // evidence of a mismatch (#6349).
+        for (const record of result.keptByProcessNameOverride) {
+          logger.info('SYSTEM', `Kept plugin cache version ${record.version}: its recorded process is still a Claude process though its start time differs`, {
+            ...sweeper,
+            ...record,
+          });
+        }
+        for (const failure of result.failed) {
+          logger.warn('SYSTEM', `Could not prune plugin cache version ${failure.version}`, { reason: failure.reason });
+        }
+      }).catch(error => {
+        logger.warn('SYSTEM', 'Plugin cache prune failed; old version folders are kept until the next sweep', {},
+          error instanceof Error ? error : new Error(String(error)));
+      }).finally(() => {
+        this.pluginCachePruneInFlight = false;
+      });
+    };
+    this.pluginCachePruneTimer = setTimeout(() => {
+      sweep();
+      if (this.isShuttingDown) return;
+      this.pluginCachePruneTimer = setInterval(sweep, PLUGIN_CACHE_PRUNE_INTERVAL_MS);
+      this.pluginCachePruneTimer.unref?.();
+    }, PLUGIN_CACHE_PRUNE_FIRST_DELAY_MS);
+    this.pluginCachePruneTimer.unref?.();
+  }
+
+  private stopPluginCachePrune(): void {
+    if (this.pluginCachePruneTimer != null) {
+      clearTimeout(this.pluginCachePruneTimer);
+      clearInterval(this.pluginCachePruneTimer);
+      this.pluginCachePruneTimer = null;
+    }
+  }
+
+  /**
+   * Auto-update check (src/services/auto-update/auto-update-check.ts), timed
+   * like log retention: the first tick waits 5 minutes so boot and the first
+   * session's hooks finish before any background network work, then one tick
+   * runs every hour so the quiet rule can find a quiet hour. The check itself
+   * reaches the network about once a day. Settings are re-read every tick, and
+   * a failing tick is logged with its stage (logFailedAutoUpdateTick: at ERROR,
+   * once per boot for a broken settings file) and never reaches the worker.
+   * A tick still running when shutdown begins is stopped by the check
+   * itself, right before it would launch (isWorkerShuttingDown).
+   * Started by start() once the server listens, before background
+   * initialization, so it also runs on a worker whose initialization failed.
+   * Local worker only: the server runtime is rebuilt, never self-updated.
+   */
+  private startAutoUpdateTimer(): void {
+    if (this.autoUpdateTimer != null || this.isShuttingDown) return;
+    const oncePerBootLogsWritten = new Set<AutoUpdateOncePerBootLogKey>();
+    const tick = async (): Promise<void> => {
+      if (this.isShuttingDown) return;
+      try {
+        await runAutoUpdateCheck(this.buildAutoUpdateCheckDeps(oncePerBootLogsWritten));
+      } catch (error) {
+        logFailedAutoUpdateTick(error, oncePerBootLogsWritten);
+      }
+    };
+    this.autoUpdateTimer = setTimeout(() => {
+      void tick();
+      if (this.isShuttingDown) return;
+      this.autoUpdateTimer = setInterval(() => void tick(), AUTO_UPDATE_TICK_INTERVAL_MS);
+      this.autoUpdateTimer.unref?.();
+    }, AUTO_UPDATE_FIRST_TICK_DELAY_MS);
+    this.autoUpdateTimer.unref?.();
+  }
+
+  /**
+   * One tick's view of the worker; settings are read inside the tick, so a
+   * change applies on the next one. The timer runs from the moment the server
+   * listens, so every signal here copes with a startup that has not finished
+   * or failed: the session manager, server and viewer broadcaster exist from
+   * the constructor on, and a signal whose component initializeBackground has
+   * not created (the database, My Work's routes, the corpus routes) throws,
+   * which the check logs and counts as busy, never quiet.
+   */
+  private buildAutoUpdateCheckDeps(oncePerBootLogsWritten: Set<AutoUpdateOncePerBootLogKey>): AutoUpdateCheckDeps {
+    return {
+      now: Date.now,
+      // Gates 1 and 2 read the files doctor's Auto-update row reads, with the same readers.
+      ...productionAutoUpdateSwitchReaders({ env: process.env, resolvePluginRoot: () => resolvePluginRoot() }),
+      // known_marketplaces.json is written back at the path it is read from,
+      // with the atomic writer install.ts registerMarketplace uses.
+      writeClaudeCodeKnownMarketplaces: (knownMarketplaces) => writeClaudeCodeKnownMarketplacesUnlessReadOnly(knownMarketplacesPath(), knownMarketplaces),
+      findNpxOnWorkerPath: () => findNpxForTheInstaller(),
+      readState: () => readAutoUpdateState(),
+      writeState: (state) => writeAutoUpdateState(state),
+      fetchJson: fetchJsonWithTimeout,
+      // isWorkerQuietBySignals explains which signals count and why.
+      isWorkerQuiet: () => isWorkerQuietBySignals({
+        hasSessionActivitySince: (cutoffMs) => this.sessionManager.hasSessionActivitySince(cutoffMs),
+        // getSessionStore throws 'Database not initialized' until initializeBackground opens it.
+        getNewestCapturedActivityAt: () => this.dbManager.getSessionStore().getNewestCapturedActivityEpoch(),
+        getQueueDepth: () => this.sessionManager.getTotalQueueDepth(),
+        getInFlightRequestCount: () => this.server.getInFlightRequestCount(),
+        // My Work's routes are null until mounted: no My Work stream is open
+        // then, and counting none leaves the most requests counted as busy.
+        getViewerClientCount: () => this.viewerEventStreamClientCount(),
+        getRunningBackgroundJobs: () => this.runningBackgroundJobNames(),
+      }, Date.now()),
+      isProcessAlive: isPidAlive,
+      readInterruptedAttemptInstall: workerInterruptedAttemptReader(),
+      isWorkerShuttingDown: () => this.isShuttingDown,
+      // The installer runs outside the worker: a detached hop starts the
+      // supervisor from this worker's own script and exits, so no restart or
+      // recycle of this worker can reach it (auto-update-launch.ts).
+      launchSupervisor: async (versions) => launchAutoUpdateSupervisor(versions, productionAutoUpdateLaunchDeps({ scriptPath: __filename })),
+      captureEvent: (event, properties) => captureEvent(event, properties),
+      oncePerBootLogsWritten,
+    };
+  }
+
+  /**
+   * The worker's own long-running jobs that are running now and are not a
+   * session, a queued message or an open request, for the auto-update quiet
+   * check, which counts any as busy. These are the jobs a restart would cut
+   * off with their work lost, the rule SetupStateView.backgroundWorkRunning
+   * states for the installer:
+   *  - My Work's extraction run (the setup scan with its hosted upload, or the
+   *    automatic refresh, an agent run with no time limit) and its history
+   *    import, the work the installer already waits for before it restarts
+   *    the worker (WorkViewRoutes.backgroundWorkRunning), except a setup scan
+   *    held at the upload question, which runs nothing
+   *    (countScanWaitingForUploadAnswer: false);
+   *  - My Work's card-wording requests, chat completions whose spend is lost
+   *    (WorkViewRoutes.cardWordingRequestsRunning);
+   *  - corpus builds and rebuilds that outlive their request
+   *    (CorpusRoutes.corpusBuildsRunning);
+   *  - Telegram session wrap-ups, which nothing asks for again after a
+   *    restart (SessionManager.getSessionWrapupsInFlight).
+   * Left out, because a restart loses nothing of theirs: the hook-spool drain
+   * (exactly-once across restarts, hook-spool.ts), cloud sync push and pull,
+   * media sync and the Chroma backfill (each resumes from what it saved), the
+   * backup snapshot (a .partial file the next snapshot removes), the context
+   * cache (re-rendered at boot), the transcript watcher (resumes from its saved
+   * checkpoint), focus sharing and shared work state (idempotent rounds), and
+   * the one-time boot jobs, which retry on the next start or are no-ops there
+   * (the FTS reclaim keeps the merge steps it committed, and a partly merged
+   * index is valid: FtsMaintenance.ts). A restore runs before the database
+   * opens, while the database read already reads busy.
+   *
+   * Throws while a component that runs one of them is missing:
+   * initializeBackground has not created it yet, or failed before it did, so
+   * whether its job runs cannot be read.
+   */
+  private runningBackgroundJobNames(): string[] {
+    if (this.workViewRoutes == null) {
+      throw new Error('My Work\'s routes are not mounted (background initialization has not reached them, or failed before it did), so its extraction run, history import and card wording cannot be read');
+    }
+    if (this.corpusRoutes == null) {
+      throw new Error('The corpus routes are not registered (background initialization has not reached them, or failed before it did), so a corpus build cannot be read');
+    }
+    const running: string[] = [...this.workViewRoutes.backgroundWorkRunning({ countScanWaitingForUploadAnswer: false, failOnUnreadableRefresh: true })];
+    if (this.workViewRoutes.cardWordingRequestsRunning() > 0) running.push('my-work-card-wording');
+    if (this.corpusRoutes.corpusBuildsRunning() > 0) running.push('corpus-build');
+    if (this.sessionManager.getSessionWrapupsInFlight() > 0) running.push('telegram-session-wrapup');
+    return running;
+  }
+
+  /**
+   * Run once initialization has completed, the moment GET /api/ready reports
+   * ready: a worker that finished starting on the version the install
+   * resolves to proves the install works, however it was fixed (the fix
+   * command, Claude Code's /plugin update, `npx claude-mem repair`, an older
+   * installer, or this worker on the previous version coming up after the
+   * supervisor gave up). So an unresolved restore_failed outcome, and an
+   * attempt cut off without an outcome, are marked resolved with the time and
+   * this worker's version, and the SessionStart notice and the doctor warning
+   * stop. Nothing is marked while an attempt's supervisor may still be
+   * working (auto-update-state-file.ts markAutoUpdateFailuresResolvedByReadyWorker
+   * says when). A state file that cannot be read or written is logged and
+   * never fails the worker's start.
+   */
+  private resolveAutoUpdateFailuresNowThatThisWorkerIsReady(): void {
+    try {
+      const resolved = resolveAutoUpdateFailuresOnWorkerReady({
+        now: Date.now(),
+        workerVersion: packageVersion,
+        resolvedVersion: resolvePluginRoot()?.version ?? null,
+        isProcessAlive: isPidAlive,
+      });
+      if (resolved.outcome !== null) {
+        logger.info('AUTO_UPDATE', `This worker on ${packageVersion} finished starting, so the failed automatic update to ${resolved.outcome.targetVersion} no longer needs a fix`, {
+          failureStage: resolved.outcome.failureStage,
+        });
+      }
+      if (resolved.interruptedAttempt !== null) {
+        logger.info('AUTO_UPDATE', `This worker on ${packageVersion} finished starting, so the interrupted automatic update to ${resolved.interruptedAttempt.targetVersion} no longer needs a fix`, {
+          attemptStartedAt: new Date(resolved.interruptedAttempt.startedAt).toISOString(),
+        });
+      }
+    } catch (error: unknown) {
+      logger.warn('AUTO_UPDATE', 'Could not mark auto-update failures resolved after this worker finished starting; the notice and doctor may still show them until the next start', {
+        workerVersion: packageVersion,
+      }, error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  private stopAutoUpdateTimer(): void {
+    // `!= null` and both clears: the same reasons as stopLogRetention.
+    if (this.autoUpdateTimer != null) {
+      clearTimeout(this.autoUpdateTimer);
+      clearInterval(this.autoUpdateTimer);
+      this.autoUpdateTimer = null;
+    }
+  }
+
   private registerRoutes(): void {
+    // User-facing routes that have no event of their own. Capture, search,
+    // corpus, setup and work state are skipped inside workerFeature.
+    this.server.app.use((req, res, next) => {
+      const feature = workerFeature(req.method, req.path);
+      if (!feature) {
+        next();
+        return;
+      }
+      const startedAt = Date.now();
+      res.once('finish', () => {
+        captureEvent('feature_used', {
+          feature,
+          outcome: res.statusCode >= 200 && res.statusCode < 400 ? 'ok' : 'error',
+          duration_ms: Date.now() - startedAt,
+        });
+      });
+      next();
+    });
 
     this.server.registerRoutes(new ChromaRoutes());
 
@@ -638,7 +1000,8 @@ export class WorkerService implements WorkerRef {
       SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_WORKER_INGEST_MAX_BYTES,
     ));
 
-    this.server.registerRoutes(new ViewerRoutes(this.sseBroadcaster, this.dbManager, this.sessionManager));
+    this.server.registerRoutes(new ViewerRoutes(this.sseBroadcaster, this.dbManager, this.sessionManager,
+      () => this.viewerSync.getSnapshot()));
     const sessionRoutes = new SessionRoutes(
       this.sessionManager,
       this.dbManager,
@@ -666,6 +1029,7 @@ export class WorkerService implements WorkerRef {
     this.server.registerRoutes(new WorkStateRoutes(this.dbManager));
     this.server.registerRoutes(new SettingsRoutes(this.settingsManager));
     this.server.registerRoutes(new LogsRoutes());
+    this.server.registerRoutes(new MessagesTelemetryRoutes());
     this.server.registerRoutes(new MemoryRoutes(this.dbManager, 'claude-mem'));
     this.server.registerRoutes(new MemoryIngestRoutes(this.dbManager));
     this.server.registerRoutes(new DedupRoutes(this.dbManager));
@@ -709,7 +1073,23 @@ export class WorkerService implements WorkerRef {
 
   async start(): Promise<void> {
     const port = getWorkerPort();
-    const host = getWorkerHost();
+    // A leftover CLAUDE_MEM_TV_TOKEN with a non-loopback host and no local API
+    // token binds to loopback: see resolveWorkerBindHost.
+    const host = resolveWorkerBindHost({
+      configuredHost: getWorkerHost(),
+      legacyTvToken: readLegacyTvToken(USER_SETTINGS_PATH),
+      localApiTokenSet: this.localApiTokenEnabled,
+    });
+
+    // The token crosses a plain-HTTP hop only when the user names a remote host
+    // (#6390): say so, once, at boot.
+    warnOnPlainHttpRemoteTokenHost({
+      configuredHost: getWorkerHost(),
+      localApiTokenSet: this.localApiTokenEnabled,
+      remoteTokenHost: SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH, false, { readOnly: true })
+        .CLAUDE_MEM_LOCAL_API_TOKEN_REMOTE_HOST,
+      workerUrl: buildWorkerUrl('/api/health'),
+    });
 
     // Phase 3 telemetry: bridge logged errors into PostHog Error Tracking
     // WITHOUT the logger importing telemetry (no import cycle). captureException
@@ -735,10 +1115,10 @@ export class WorkerService implements WorkerRef {
       logger.failure('SYSTEM', 'Worker boot timed out before binding port — exiting', {
         host,
         port,
-        deadlineMs: BOOT_BIND_DEADLINE_MS,
+        deadlineMs: WORKER_BOOT_BIND_DEADLINE_MS,
       });
       process.exit(WORKER_BOOT_FAILED_EXIT_CODE);
-    }, BOOT_BIND_DEADLINE_MS);
+    }, WORKER_BOOT_BIND_DEADLINE_MS);
 
     // Must run before startSupervisor(): its validateWorkerPidFile() removes
     // the dead previous run's stale PID file, which crash detection needs.
@@ -755,22 +1135,12 @@ export class WorkerService implements WorkerRef {
     clearTimeout(this.bootWatchdog);
     this.bootWatchdog = null;
 
-    if (this.tvToken) {
-      // Operators need to see, in the log, that a remote surface is open.
-      // Never log the token itself.
-      logger.info('SYSTEM', 'Observation TV remote broadcast enabled', {
-        host,
-        allowedPaths: ['/tv', '/tv.html', '/stream', 'GET /api/observations'],
-      });
-    } else if (host !== '127.0.0.1' && host !== '::1' && host !== '::ffff:127.0.0.1' && host !== 'localhost') {
-      // Warn, do not refuse to bind: docs/docker.md tells people to set
-      // CLAUDE_MEM_WORKER_HOST=0.0.0.0, and refusing would break that install.
-      logger.warn(
-        'SECURITY',
-        'Worker bound to a non-loopback host with no CLAUDE_MEM_TV_TOKEN — the full worker API, including provider API keys via GET /api/settings, is reachable from the network',
-        { host }
-      );
-    }
+    // The auto-update timer starts here, as soon as the server listens, not
+    // with log retention at the end of initializeBackground: a release whose
+    // later startup fails or hangs must still update to a release the owner
+    // promotes to fix it. Every signal its tick reads copes with a startup
+    // that has not finished or failed (buildAutoUpdateCheckDeps).
+    this.startAutoUpdateTimer();
 
     writePidFile({
       pid: process.pid,
@@ -799,6 +1169,11 @@ export class WorkerService implements WorkerRef {
     });
   }
 
+  private notifyReviewStackChanged(): void {
+    this.workViewRoutes?.publishReviewStackChanged();
+    this.dbManager.getCloudSync()?.notify();
+  }
+
   private async initializeBackground(): Promise<void> {
     try {
       logger.info('WORKER', 'Background initialization starting...');
@@ -816,7 +1191,7 @@ export class WorkerService implements WorkerRef {
       ModeManager.getInstance().loadMode(modeId);
       logger.info('SYSTEM', `Mode loaded: ${modeId}`);
 
-      const dependencyHealth = runWorkerDependencyPreflight({
+      const dependencyHealth = await runWorkerDependencyPreflight({
         settings,
         classifyClaudeError,
       });
@@ -848,10 +1223,15 @@ export class WorkerService implements WorkerRef {
       // the database; the restore waits that long for it to let go.
       await applyPendingRestore(DB_PATH, paths.backups(), {
         busyRetryWindowMs: getPlatformTimeout(WORKER_GRACEFUL_SHUTDOWN_DEADLINE_BASE_MS),
+        restoreCatchUpScope: restoreCatchUpScope(
+          settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL,
+          settings.CLAUDE_MEM_CLOUD_SYNC_USER_ID,
+          settings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID,
+        ),
       });
 
       logger.info('WORKER', 'Checking for one-time CWD remap...');
-      runOneTimeCwdRemap();
+      await runOneTimeCwdRemap();
 
       const chromaEnabled = settings.CLAUDE_MEM_CHROMA_ENABLED !== 'false';
       if (chromaEnabled) {
@@ -862,14 +1242,49 @@ export class WorkerService implements WorkerRef {
       }
 
       logger.info('WORKER', 'Initializing database manager...');
-      await this.dbManager.initialize();
+      // A replacement worker can boot while another connection is writing
+      // (#3603). SQLITE_BUSY* here is transient, so retry it for a bounded
+      // time (db-init-retry.ts states the budget) before settling on `failed`.
+      await initializeDatabaseWithBusyRetry(this.dbManager, { shouldStop: () => this.isShuttingDown });
       // Shutdown may have begun while initialization was pending.
       if (this.isShuttingDown) return;
 
       // Work View starts background refresh in its constructor. Keep every
       // read-only handle behind successful schema checks and migrations (#5127).
+      this.sharedWorkSync = new SharedWorkSync(this.dbManager.getConnection(), {
+        databasePath: DB_PATH, directory: path.join(DATA_DIR, 'work-view'),
+        deviceId: this.dbManager.getSessionStore().getLocalSyncDeviceId(),
+        notify: () => this.dbManager.getCloudSync()?.notify(),
+        enabled: settings.CLAUDE_MEM_WORK_VIEW_SHARED_STATE === 'true',
+      });
+      this.sharedWorkSync.start();
+      // My Work's "continue this conversation": one turn per Send, run by the owner's own CLI. Memory only; it starts
+      // nothing by itself. Every open My Work window is told when an exchange ends, by its id and state only.
+      this.conversationContinuationRunner = new ConversationContinuationRunner({
+        recordedFolderForConversation: (platform, conversationSessionId) =>
+          this.dbManager.getSessionStore().getRecordedFolderForConversation(platform, conversationSessionId),
+        // Checks only the conversation's own CLI: checking Gemini too could start the Gemini CLI on every Send and Open.
+        detectAgent: agentId => detectUsableAgent(agentId),
+        spawnImpl: spawn,
+        onChange: exchange => this.workViewRoutes?.publishConversationContinuation(exchange),
+        // Its turns and opens stay in the supervisor's registry while they run, like every process the worker starts.
+        // shutdown() sends them their stop first (workViewRoutes.close), waits for them alongside the graceful shutdown's
+        // other steps and before its cascade, and force-stops what is left of any still running before the worker exits
+        // or starts its successor.
+        processRegistry: getSupervisor().getRegistry(),
+      });
       this.workViewRoutes = new WorkViewRoutes({
-        getLocalDeviceId: () => this.dbManager.getCloudSync()?.status().deviceId ?? '',
+        ...(settings.CLAUDE_MEM_WORK_VIEW_SHARED_STATE === 'true' ? {
+          persistSharedCopy: (requestId: string, entry: { fingerprint: string; copy: unknown; generatedAt: number }) => this.sharedWorkSync!.persistCopy(requestId, entry),
+          saveSharedLedgerFile: (name: string, value: unknown) => this.sharedWorkSync!.saveFile(name, value),
+          saveSharedReview: input => this.sharedWorkSync!.saveReview(input),
+          prepareSharedOwnerAction: () => this.sharedWorkSync!.prepareOwnerAction(),
+          answerSharedSuggestion: (conversationKey, action, expectedHash) => this.sharedWorkSync!.answerSuggestion(conversationKey, action, expectedHash),
+        } : {}),
+        getSharedStatus: () => this.sharedWorkSync?.status() ?? { enabled: false },
+        getSyncStatus: () => this.viewerSync.getSnapshot(),
+        updateViewerActivity: (id, visible, sequence) => this.viewerActivity.update(id, visible, sequence),
+        getLocalDeviceId: () => this.dbManager.getSessionStore().getLocalSyncDeviceId(),
         // My Rules saves as work-state rows, so a rule change syncs like any other write.
         appendWorkStateEntry: (entry) => {
           this.dbManager.getSessionStore().appendWorkStateEntry(entry);
@@ -879,7 +1294,7 @@ export class WorkerService implements WorkerRef {
         // Hook rows an agent wrote are kept out of goals, work and rules extraction.
         setupScan: new SetupScan({
           getStore: () => this.dbManager.getSessionStore(),
-          // Hosted setup does not probe or wait for an agent login.
+          // The refresh runner checks the configured agent when the scan has work to organize.
           saveAgentWrittenPromptIds: promptIds => writeJsonAtomic(path.join(DATA_DIR, 'work-view', AGENT_WRITTEN_PROMPTS_FILE), { promptIds, updatedAt: new Date().toISOString() }),
         }),
         // Finish Setup's history upload to CMEM Pro, with the setup token checkout saved.
@@ -888,8 +1303,18 @@ export class WorkerService implements WorkerRef {
           origin: () => cmemProOrigin(),
           token: () => SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_CLOUD_SYNC_TOKEN?.trim() || null,
         }),
+        conversationContinuationRunner: this.conversationContinuationRunner,
       });
       this.server.registerRoutes(this.workViewRoutes);
+      this.server.registerRoutes(new ReviewStackRoutes(
+        this.dbManager.getConnection(), this.dbManager.getSessionStore().getLocalSyncDeviceId(),
+        () => this.notifyReviewStackChanged(),
+        () => this.workViewRoutes!.readWorkSnapshot(),
+      ));
+      this.stopDeliverableReviewMaintenance = startDeliverableReviewMaintenance(
+        this.dbManager.getSessionStore(), () => SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH),
+        () => this.notifyReviewStackChanged(),
+      );
       this.initPhaseTracker.setInitPhase('db_ready');
 
       // Write hooks never wait on the worker: they spool one file per event.
@@ -937,18 +1362,28 @@ export class WorkerService implements WorkerRef {
       // count the health endpoint reports.
       const cloudSyncForPull = this.dbManager.getCloudSync();
       const pullDeviceId = cloudSyncForPull?.status().deviceId ?? '';
-      if (cloudSyncForPull && pullDeviceId !== '') {
+      // Pulls carry the token, so they use only the hub URL CloudSync validated.
+      const pullHubUrl = cloudSyncForPull?.requestHubUrl() ?? null;
+      if (cloudSyncForPull && pullDeviceId !== '' && pullHubUrl) {
         const syncApply = new SyncApply(this.dbManager.getConnection(), {
           deviceId: pullDeviceId,
           chromaSync: this.dbManager.getChromaSync(),
+          restoreCatchUpScope: restoreCatchUpScope(
+            settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL,
+            settings.CLAUDE_MEM_CLOUD_SYNC_USER_ID,
+            pullDeviceId,
+          ),
         });
         this.syncClient = new SyncClient(syncApply, {
-          hubUrl: settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL,
+          hubUrl: pullHubUrl,
           token: settings.CLAUDE_MEM_CLOUD_SYNC_TOKEN,
           userId: settings.CLAUDE_MEM_CLOUD_SYNC_USER_ID,
           deviceId: pullDeviceId,
           deviceName: settings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_NAME,
           isSessionActive: () => this.sessionManager.getActiveSessionCount() > 0,
+          // Replica-only workers have no sessions to select the active tier.
+          // Keep their HTTP safety poll at 30s as well as disabling suspension.
+          ...keepPullingOptions(settings.CLAUDE_MEM_CLOUD_SYNC_KEEP_PULLING === 'true'),
           // Advisory WebSocket (plan Phase 4): enabled by default alongside
           // the hub URL; CLAUDE_MEM_CLOUD_SYNC_WS='false' pins HTTP-only.
           wsEnabled: settings.CLAUDE_MEM_CLOUD_SYNC_WS !== 'false',
@@ -975,7 +1410,14 @@ export class WorkerService implements WorkerRef {
         logger.warn('WORKER', `CLAUDE_MEM_SEARCH_RECENCY_DAYS: invalid value "${settings.CLAUDE_MEM_SEARCH_RECENCY_DAYS}" — keeping the default ${SEARCH_CONSTANTS.RECENCY_WINDOW_MS / 86_400_000}-day window. Use a non-negative integer of days; 0 disables the window.`, { value: settings.CLAUDE_MEM_SEARCH_RECENCY_DAYS });
       }
       const searchRecencyWindowMs = parsedRecencyWindowMs ?? SEARCH_CONSTANTS.RECENCY_WINDOW_MS;
+      const parsedMaxDistance = parseSearchMaxDistance(settings.CLAUDE_MEM_SEARCH_MAX_DISTANCE);
+      if (parsedMaxDistance === null) {
+        logger.warn('WORKER', 'CLAUDE_MEM_SEARCH_MAX_DISTANCE must be a non-negative finite number or empty; leaving the semantic cutoff disabled.');
+      }
       const contextReader = getContextReadWorker();
+      contextReader.setTimeoutListener(({ method, queuedMs, runningMs }) => {
+        captureEvent('context_read_timed_out', { read_method: method, queue_wait_ms: queuedMs, duration_ms: runningMs });
+      });
       const searchManager = new SearchManager(
         this.dbManager.getSessionSearch(),
         this.dbManager.getSessionStore(),
@@ -983,7 +1425,9 @@ export class WorkerService implements WorkerRef {
         formattingService,
         timelineService,
         searchRecencyWindowMs,
-        contextReader
+        contextReader,
+        this.deepSearchClient,
+        parsedMaxDistance ?? Infinity
       );
       // Precomputed SessionStart context (liveness plan, Phase 6): the route
       // records each live render, the service re-renders on writes.
@@ -993,6 +1437,7 @@ export class WorkerService implements WorkerRef {
           return this.searchRoutes.renderContextVariant(keys);
         },
         expandProjectReadKeys: (projects) => contextReader.readKeys(projects),
+        listCatalogProjects: () => this.dbManager.getSessionStore().getProjectCatalog().projects,
         // Local-first: the local db is the source of truth, so the files are
         // servable with or without cloud sync. Sync applies other devices' ops in
         // the background, and every applied op invalidates the files (SyncApply).
@@ -1007,16 +1452,22 @@ export class WorkerService implements WorkerRef {
         searchManager.getOrchestrator(),
         this.corpusStore
       );
-      const knowledgeAgent = new KnowledgeAgent(this.corpusStore);
-      this.server.registerRoutes(new CorpusRoutes(this.corpusStore, corpusBuilder, knowledgeAgent));
+      // The corpus agent is the Claude Agent SDK unless CLAUDE_MEM_CORPUS_AGENT
+      // is "api". The setting is read on every call, so this one instance
+      // serves a change without a restart (see knowledge/CorpusAgent.ts).
+      const corpusAgent = await createCorpusAgent(this.corpusStore);
+      this.corpusRoutes = new CorpusRoutes(this.corpusStore, corpusBuilder, corpusAgent);
+      this.server.registerRoutes(this.corpusRoutes);
       logger.info('WORKER', 'CorpusRoutes registered');
 
       // Cloud sync status endpoint. Registered late (SearchRoutes pattern)
       // because it reads dbManager.getCloudSync(), which exists only after
       // dbManager.initialize() above — and unconditionally, so an
       // unconfigured install answers {configured: false} instead of 404.
-      this.server.registerRoutes(new CloudSyncRoutes(this.dbManager));
+      this.server.registerRoutes(new CloudSyncRoutes(this.dbManager, this.viewerSync));
+      this.server.registerRoutes(new SyncRecoveryRoutes(this.dbManager));
       logger.info('WORKER', 'CloudSyncRoutes registered');
+      this.viewerSync.start();
       // TeamBrain proxy for the team_* MCP tools, beside cloud sync because it
       // signs with the same credentials. Settings are read per request, so a
       // join or leave applies without a restart.
@@ -1030,13 +1481,25 @@ export class WorkerService implements WorkerRef {
       this.server.registerRoutes(new BackupRoutes(this.dbManager));
       logger.info('WORKER', 'BackupRoutes registered');
 
+      // Install the terminal 404 and error handlers after the last route.
+      // Without them the worker keeps Express's default handler, which answers a
+      // forwarded error (such as a malformed JSON body) with an HTML page that
+      // carries a stack trace and absolute paths, and an unknown route with an
+      // HTML 404 instead of the JSON the rest of the API speaks.
+      this.server.finalizeRoutes();
+
       this.initializationCompleteFlag = true;
       this.resolveInitialization();
       this.initPhaseTracker.setInitPhase('ready');
       logger.info('SYSTEM', 'Core initialization complete (DB + search ready)');
+      // Optional raw-tool indexing yields between committed batches. Start only
+      // after core routes are usable; shutdown preserves the committed cursor.
+      void this.dbManager.initializeToolUseSearch();
+      this.resolveAutoUpdateFailuresNowThatThisWorkerIsReady();
 
-      // Lifecycle telemetry (person profile = anonymous install UUID). ide is
-      // this install's dominant client read from session history — a bounded
+      // Lifecycle telemetry. Profile-less: a person on this id would make every
+      // later worker event bill as identified. ide is
+      // this install's dominant client, read from session history — a bounded
       // platform enum (claude-code / cursor / ...), never user data. Props are
       // rebuilt per capture so the daily heartbeat reports the install's
       // current DB size/age/activity, not boot-time values.
@@ -1078,7 +1541,7 @@ export class WorkerService implements WorkerRef {
         previous_shutdown: this.previousShutdown,
         ...(this.previousUptimeSeconds !== null && { previous_uptime_seconds: this.previousUptimeSeconds }),
         ...buildLifecycleProps(),
-      }, { person: true });
+      });
       telemetryBuffer.start();
 
       // One-time historical telemetry backfill (anonymized daily rollups).
@@ -1106,8 +1569,8 @@ export class WorkerService implements WorkerRef {
       // Seed Grok Bot Memory INDEX files from current observations so seats
       // do not wait for the next store before the mid-attach file exists.
       notifyGrokBotIndex();
-      // Standing line / project-map edits must reach idle seats too.
-      watchGrokBotIndexSettings();
+      // Imports, sync, deletions and settings edits must reach idle seats too.
+      watchGrokBotIndexChanges();
 
       if (this.chromaMcpManager) {
         ChromaSync.registerBackfillStore(this.dbManager.getSessionStore());
@@ -1136,6 +1599,7 @@ export class WorkerService implements WorkerRef {
       // lands ~5 minutes after start, then every backup interval.
       this.dbManager.getBackupManager()?.start();
       this.startLogRetention();
+      this.startPluginCachePrune();
 
       const mcpServerPath = path.join(__dirname, 'mcp-server.cjs');
       this.mcpReady = existsSync(mcpServerPath);
@@ -1169,6 +1633,11 @@ export class WorkerService implements WorkerRef {
       // /api/ready readers must recycle.
       if (!this.initializationCompleteFlag) {
         this.initPhaseTracker.setInitPhase('failed', error instanceof Error ? error.message : String(error));
+      }
+      // A failed start still answers with JSON. Its /api and /v1 requests keep
+      // getting the init gate's 503; only unknown paths and errors reach these.
+      if (!this.server.routesFinalized) {
+        this.server.finalizeRoutes();
       }
     }
   }
@@ -1263,7 +1732,7 @@ export class WorkerService implements WorkerRef {
     }
 
     try {
-      this.transcriptWatcher = new TranscriptWatcher(transcriptConfig, statePath, 'in-process', transcriptCheckpointGate);
+      this.transcriptWatcher = new TranscriptWatcher(transcriptConfig, statePath, 'in-process');
       await this.transcriptWatcher.start();
     } catch (error) {
       this.transcriptWatcher?.stop();
@@ -1305,10 +1774,18 @@ export class WorkerService implements WorkerRef {
       isShuttingDown: () => this.isShuttingDown,
       markShuttingDown: () => { this.isShuttingDown = true; },
       beforeGracefulShutdown: async () => {
+        this.memoryFeedInvalidation.close();
+        stopGrokBotIndexChanges();
+        void this.deepSearchClient.close();
         this.workViewRoutes?.close();
         this.workViewRoutes = null;
+        this.stopDeliverableReviewMaintenance?.();
+        this.sharedWorkSync?.close();
+        this.sharedWorkSync = null;
         this.stopPendingSessionResume();
         this.stopLogRetention();
+        this.stopPluginCachePrune();
+        this.stopAutoUpdateTimer();
         this.hookSpoolDrainer.stop();
         // Stop the idle monitor before the drain: its own trigger has
         // already disarmed it, and a route- or signal-initiated drain must
@@ -1331,6 +1808,8 @@ export class WorkerService implements WorkerRef {
 
         // Stop the pull loop before the DB starts closing: stop() clears the
         // timer and makes any in-flight cycle bail before its next DB touch.
+        this.viewerActivity.close();
+        this.viewerSync.close();
         if (this.syncClient) {
           this.syncClient.stop();
           this.syncClient = null;
@@ -1349,19 +1828,27 @@ export class WorkerService implements WorkerRef {
       },
       performGracefulShutdown: () => performGracefulShutdown({
         server: this.server.getHttpServer(),
+        // workViewRoutes.close above sent them their stop: they end on it while the session drain and the other steps run,
+        // and before the supervisor's cascade.
+        commandsStoppedAsShutdownBegan: this.conversationContinuationRunner ?? undefined,
         sessionManager: this.sessionManager,
         mcpClient: this.mcpClient,
-        contextReader: { close: closeContextReadWorker },
+        contextReader: { close: async () => { await Promise.all([closeContextReadWorker(), this.deepSearchClient.close()]); } },
         dbManager: this.dbManager,
         chromaMcpManager: this.chromaMcpManager || undefined
       }),
       gracefulDeadlineMs: getPlatformTimeout(WORKER_GRACEFUL_SHUTDOWN_DEADLINE_BASE_MS),
+      // No turn or open My Work started may outlive this worker, however the graceful shutdown ended.
+      forceStopCommandsStillRunning: async () => { await this.conversationContinuationRunner?.forceStopCommandsStillRunning(); },
+      // Nor any other child in the supervisor's registry, when the graceful shutdown did not get to finish its cascade.
+      stopEveryRegisteredChildProcess: () => getSupervisor().stop(),
       restartHandoff: {
         port: getWorkerPort(),
         portFreeTimeoutMs: getPlatformTimeout(5000),
-        // Prefer the marketplace-installed script so the successor boots the
-        // freshly-synced plugin, falling back to this script for dev trees /
-        // CI where no marketplace copy exists.
+        // Resolve the successor through the shared oracle — the highest
+        // version with a complete dependency closure, cache before
+        // marketplace — falling back to this script for dev trees / CI
+        // where no installed copy exists.
         resolveSuccessorScript: () => resolveWorkerScriptPath() ?? __filename,
         waitForPortFree,
         // Owner-or-dead guarded (Phase 5): the dying worker may delete the
@@ -1420,7 +1907,7 @@ export class WorkerService implements WorkerRef {
 }
 
 export async function ensureWorkerStarted(port: number): Promise<WorkerStartResult> {
-  return ensureWorkerStartedShared(port, __filename);
+  return ensureWorkerStartedShared(port, resolveWorkerScriptPath() ?? __filename);
 }
 
 export type ParsedWorkerCommand = {
@@ -1468,6 +1955,28 @@ function printWorkerAliasHelp(): never {
   process.exit(1);
 }
 
+/**
+ * Exit with a usage error on any `--flag` the command does not know, like
+ * `prune` does: a typo such as `--dryrun` must not run the real, data-changing
+ * action. Value flags may also be written `--name=value`.
+ */
+function rejectUnknownCliFlags(args: string[], usage: string, booleanFlags: string[], valueFlags: string[] = []): void {
+  for (const arg of args) {
+    if (!arg.startsWith('--') || booleanFlags.includes(arg)) continue;
+    if (valueFlags.some(flag => arg === flag || arg.startsWith(`${flag}=`))) continue;
+    console.error(`Unknown argument: ${arg}`);
+    console.error(usage);
+    process.exit(1);
+  }
+}
+
+function printWorkerServiceUsage(): void {
+  console.error('Usage: worker-service <command>');
+  console.error('Commands: start, stop, restart, status, hook <platform> <event>, worker <command>, server <command>,');
+  console.error('  adopt, project, transcript, generate, clean, cleanup, cursor, grok, memory, kimi, aider, devin, zcode, mcode, muse-code, atomcode, antigravity-cli,');
+  console.error('  --daemon, --version, --help');
+}
+
 function runServerServiceCli(command: string, extraArgs: string[] = []): void {
   // Plan §1c line 149: try the post-rename script first, then fall back
   // to the legacy `server-beta-service.cjs` so users running against an
@@ -1485,7 +1994,8 @@ function runServerServiceCli(command: string, extraArgs: string[] = []): void {
     }
   }
 
-  const child = spawn(process.execPath, [serverScript, command, ...extraArgs], {
+  // `server start` runs the server in this child; its embedder loads sharp (#5601).
+  const child = spawn(process.execPath, [BUN_NO_AUTO_INSTALL_FLAG, serverScript, command, ...extraArgs], {
     stdio: 'inherit',
     windowsHide: true,
     // Strip host CLI bleed-through (CLAUDE_CODE_*, including EFFORT_LEVEL) and
@@ -1503,17 +2013,24 @@ function runServerServiceCli(command: string, extraArgs: string[] = []): void {
   });
 }
 
-function parseServerApiKeyOptions(args: string[]): Record<string, string> {
-  const options: Record<string, string> = {};
+// A flag given without a value (`--scope`, `--scope=`, `--scope --name x`)
+// maps to null so callers can reject it instead of reading a placeholder.
+function parseServerApiKeyOptions(args: string[]): Record<string, string | null> {
+  const options: Record<string, string | null> = {};
   for (let i = 0; i < args.length; i++) {
     const item = args[i];
     if (!item.startsWith('--')) {
       continue;
     }
+    const equals = item.indexOf('=');
+    if (equals !== -1) {
+      options[item.slice(2, equals)] = item.slice(equals + 1) || null;
+      continue;
+    }
     const key = item.slice(2);
     const next = args[i + 1];
     if (!next || next.startsWith('--')) {
-      options[key] = 'true';
+      options[key] = null;
       continue;
     }
     options[key] = next;
@@ -1522,8 +2039,28 @@ function parseServerApiKeyOptions(args: string[]): Record<string, string> {
   return options;
 }
 
+// Every api-key option takes a value; reject a valueless one before any write
+// so it is never read as a default (an unrestricted --project, default scopes).
+function requireServerApiKeyOptionValues(options: Record<string, string | null>, usage: string): Record<string, string> {
+  for (const [key, value] of Object.entries(options)) {
+    if (value === null) {
+      console.error(`--${key} requires a value`);
+      console.error(usage);
+      process.exit(1);
+    }
+  }
+  return options as Record<string, string>;
+}
+
+function parseServerApiKeyScopes(options: Record<string, string>): string[] {
+  const scopeFlag = options.scope ?? options.scopes;
+  return scopeFlag
+    ? scopeFlag.split(',').map(scope => scope.trim()).filter(Boolean)
+    : [...DEFAULT_LOCAL_API_KEY_SCOPES];
+}
+
 function openServerCommandDatabase(): Database {
-  ensureDir(DATA_DIR);
+  ensurePrivateDir(DATA_DIR);
   return openConfiguredSqliteDatabase(DB_PATH, { create: true, readwrite: true });
 }
 
@@ -1537,14 +2074,12 @@ function runServerApiKeyCli(args: string[]): never {
       // #2428 — when no --scope is passed, default to the scopes the local v1
       // routes actually require (read + write) so a default key works instead
       // of being authorized for nothing.
-      const scopeFlag = options.scope ?? options.scopes;
-      const scopes = scopeFlag
-        ? scopeFlag.split(',').map(scope => scope.trim()).filter(Boolean)
-        : [...DEFAULT_LOCAL_API_KEY_SCOPES];
+      const values = requireServerApiKeyOptionValues(options, 'Usage: worker-service server api-key create [--name <name>] [--team <id>] [--project <id>] [--scope <a,b>]');
+      const scopes = parseServerApiKeyScopes(values);
       const created = createServerApiKey(db, {
-        name: options.name ?? 'server-api-key',
-        teamId: options.team ?? null,
-        projectId: options.project ?? null,
+        name: values.name ?? 'server-api-key',
+        teamId: values.team ?? null,
+        projectId: values.project ?? null,
         scopes,
       });
       console.log(JSON.stringify({
@@ -1597,10 +2132,7 @@ function runServerApiKeyCli(args: string[]): never {
         console.error('Usage: worker-service server api-key migrate-scopes <id> [--scope a,b]');
         process.exit(1);
       }
-      const scopeFlag = options.scope ?? options.scopes;
-      const scopes = scopeFlag
-        ? scopeFlag.split(',').map(scope => scope.trim()).filter(Boolean)
-        : [...DEFAULT_LOCAL_API_KEY_SCOPES];
+      const scopes = parseServerApiKeyScopes(requireServerApiKeyOptionValues(options, 'Usage: worker-service server api-key migrate-scopes <id> [--scope a,b]'));
       const updated = migrateServerApiKeyScopes(db, id, scopes);
       if (!updated) {
         console.error(`API key not found: ${id}`);
@@ -1618,11 +2150,27 @@ function runServerApiKeyCli(args: string[]): never {
   }
 }
 
-async function main() {
+export async function main() {
   const { command, args: commandArgs } = parseWorkerServiceCommand(process.argv.slice(2));
   // Load the bundle without binding a port or depending on a running worker.
   if (command === '--version') {
     console.log(packageVersion);
+    return;
+  }
+  // Historical imports are local, operator-initiated commands. A preview never opens the worker DB.
+  if (command === 'import-chats') {
+    const { runHistoricalChatImport } = await import('./history-import/cli.js');
+    try {
+      await runHistoricalChatImport(commandArgs);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : 'Chat import failed.');
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (command === 'messages') {
+    const { runMessagesCommand } = await import('../cli/messages-command.js');
+    process.exitCode = runMessagesCommand(commandArgs);
     return;
   }
   if (command === 'media-smoke') {
@@ -1659,8 +2207,6 @@ async function main() {
     restoreHookOriginalCwd();
   }
 
-  const port = getWorkerPort();
-
   function exitWithStatus(status: 'ready' | 'error', message?: string): never {
     // Keep the `start` + CLAUDE_MEM_CODEX_HOOK=1 compatibility path valid for
     // legacy or custom integrations.
@@ -1669,6 +2215,32 @@ async function main() {
       : buildStatusOutput(status, message);
     console.log(JSON.stringify(output));
     process.exit(0);
+  }
+
+  // An invalid CLAUDE_MEM_WORKER_PORT stops the commands that bind or reach the
+  // port, and is never replaced by another port. Commands that don't use it run.
+  function workerPortOr(report: (message: string) => never): number {
+    try {
+      return getWorkerPort();
+    } catch (error: unknown) {
+      if (!(error instanceof InvalidWorkerPortError)) throw error;
+      return report(error.message);
+    }
+  }
+
+  function printAndExit(message: string): never {
+    console.error(message);
+    process.exit(1);
+  }
+
+  function explicitWorkerUrlOrExit(): string {
+    try {
+      return normalizeWorkerBaseUrl(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_WORKER_URL);
+    } catch (error: unknown) {
+      if (!(error instanceof InvalidWorkerUrlError)) throw error;
+      console.error(error.message);
+      process.exit(1);
+    }
   }
 
   switch (command) {
@@ -1689,6 +2261,7 @@ async function main() {
       if (resolveRuntimeContext().runtime === 'server') {
         exitWithStatus('ready');
       }
+      const port = workerPortOr(message => exitWithStatus('error', message));
       const result = await ensureWorkerStarted(port);
       if (result === 'dead') {
         // Worker-spawner records the detailed boot failure for diagnostics.
@@ -1709,6 +2282,7 @@ async function main() {
       // Capture the dying worker's pid BEFORE shutdown so the PID-file
       // cleanup below can prove it deletes THAT worker's file (or a dead
       // pid's leftover) — never a live successor's (Phase 5).
+      const port = workerPortOr(printAndExit);
       const stoppedPid = await getCurrentWorkerPid(port, 2000);
       await httpShutdown(port);
       const freed = await waitForPortFree(port, getPlatformTimeout(15000));
@@ -1722,6 +2296,14 @@ async function main() {
     }
 
     case 'restart': {
+      // A local worker here would share this client's data directory and drain
+      // the outbox that belongs to the worker at the URL, so never start one.
+      const remoteWorkerUrl = explicitWorkerUrlOrExit();
+      if (remoteWorkerUrl) {
+        console.error(`CLAUDE_MEM_WORKER_URL is set, so the worker runs at ${remoteWorkerUrl}. Restart it from whatever manages it.`);
+        process.exit(1);
+      }
+      const port = workerPortOr(printAndExit);
       logger.info('SYSTEM', 'Restarting worker');
       // Capture the old worker's pid BEFORE shutdown so we can later prove
       // the worker answering health checks is a NEW process, not the corpse.
@@ -1768,9 +2350,10 @@ async function main() {
       const restartFreed = handoffSawLiveWorker
         ? false
         : await waitForPortFree(port, getPlatformTimeout(15000));
-      // Prefer the marketplace-installed script so restart boots the
-      // freshly-synced plugin, falling back to this script for dev trees /
-      // CI where no marketplace copy exists.
+      // Resolve the restart target through the shared oracle — the highest
+      // version with a complete dependency closure, cache before
+      // marketplace — falling back to this script for dev trees / CI where
+      // no installed copy exists.
       const restartScript = resolveWorkerScriptPath() ?? __filename;
       let spawnedScript = 'none (port still bound — nothing spawned)';
       let spawnLockHeld = false;
@@ -1834,27 +2417,47 @@ async function main() {
       // either direction (a clobbered file reporting a healthy worker as
       // down, or a stale file reporting a dead worker as up). Exit code is 0
       // on every branch, matching the historical behavior.
-      const health = await fetchWorkerHealth(port, getPlatformTimeout(3000));
+      const explicitWorkerUrl = explicitWorkerUrlOrExit();
+      const health = await fetchWorkerHealth(getPlatformTimeout(3000));
       if (health && typeof health.pid === 'number') {
         console.log('Worker is running');
         console.log(`  PID: ${health.pid}`);
-        console.log(`  Port: ${port}`);
+        console.log(explicitWorkerUrl ? `  URL: ${explicitWorkerUrl}` : `  Port: ${workerPortOr(printAndExit)}`);
         if (typeof health.version === 'string') {
           console.log(`  Version: ${health.version}`);
         }
         if (typeof health.uptime === 'number') {
           console.log(`  Uptime: ${health.uptime}s`);
         }
-        if (typeof health.workerPath === 'string') {
-          console.log(`  Worker path: ${health.workerPath}`);
+        // /api/health publishes probe state only. The install path and the
+        // queue's address live on the loopback-only doctor route, which fails
+        // for a remote --worker-url; there the two lines are simply omitted.
+        const details = await fetchWorkerDoctor(getPlatformTimeout(3000));
+        if (typeof details?.health?.workerPath === 'string' && details.health.workerPath) {
+          console.log(`  Worker path: ${details.health.workerPath}`);
+          // A worker rooted outside the resolved plugin root — the
+          // leftover-alias case of #6228 — runs a copy whose dependencies
+          // and updates the install does not control, and nothing else
+          // flags it: hooks and the MCP server compare versions only.
+          // Skipped for an explicit worker URL: that worker's path belongs
+          // to another machine, so the local resolved root says nothing.
+          const resolvedRoot = explicitWorkerUrl ? null : resolvePluginRoot();
+          if (resolvedRoot && isWorkerScriptOutsideRoot(details.health.workerPath, resolvedRoot.root)) {
+            console.log(`  Warning: the worker is running from outside the resolved plugin root (${resolvedRoot.root}) — \`claude-mem restart\` boots the resolved install instead.`);
+          }
         }
         const dependencyHint = formatDependencyHealthHint(health);
         if (dependencyHint) {
           console.log(dependencyHint);
         }
-        printQueueStatusIfBullMq(health);
+        printQueueStatusIfBullMq(details);
         process.exit(0);
       }
+      if (explicitWorkerUrl) {
+        console.log(`Worker is not reachable at ${explicitWorkerUrl}`);
+        process.exit(0);
+      }
+      const port = workerPortOr(printAndExit);
       if (await isPortInUse(port)) {
         // Something owns the port but cannot answer /api/health — a wedged
         // worker mid-boot/mid-death, or a foreign process. Say so instead of
@@ -1864,6 +2467,16 @@ async function main() {
       }
       console.log('Worker is not running');
       process.exit(0);
+      break;
+    }
+
+    case AUTO_UPDATE_APPLY_COMMAND: {
+      // The auto-updater's own processes, never a user command: with
+      // --detached-hop the hop, which starts the supervisor and exits; without
+      // it the supervisor, which runs the installer (auto-update-launch.ts).
+      // The flags are parsed there; the exit code tells the worker whether the
+      // hop started the supervisor.
+      process.exit(await runAutoUpdateApplyCli(commandArgs, { scriptPath: __filename, port: workerPortOr(printAndExit) }));
       break;
     }
 
@@ -1920,6 +2533,11 @@ async function main() {
       break;
     }
 
+    case 'grok': {
+      process.exit(await handleGrokCommand(process.argv[3], process.argv.slice(4)));
+      break;
+    }
+
     case 'memory': {
       // Auto-memory ingest (sibling to transcript). Dry-run runs client-side;
       // the real store reaches the worker over HTTP from inside runMemoryCommand.
@@ -1929,10 +2547,57 @@ async function main() {
       break;
     }
 
+    case 'gemini': {
+      process.exit(await handleGeminiCommand(process.argv[3]));
+      break;
+    }
+
     case 'kimi': {
       const kimiSubcommand = process.argv[3];
       const kimiResult = await handleKimiCommand(kimiSubcommand, process.argv.slice(4));
       process.exit(kimiResult);
+      break;
+    }
+
+    case 'aider': {
+      const aiderSubcommand = process.argv[3];
+      const aiderResult = await handleAiderCommand(aiderSubcommand, process.argv.slice(4));
+      process.exit(aiderResult);
+      break;
+    }
+
+    case 'devin': {
+      const devinSubcommand = process.argv[3];
+      const devinResult = await handleDevinCommand(devinSubcommand, process.argv.slice(4));
+      process.exit(devinResult);
+      break;
+    }
+
+    case 'zcode': {
+      const zcodeSubcommand = process.argv[3];
+      const zcodeResult = await handleZCodeCommand(zcodeSubcommand, process.argv.slice(4));
+      process.exit(zcodeResult);
+      break;
+    }
+
+    case 'mcode': {
+      const mcodeSubcommand = process.argv[3];
+      const mcodeResult = await handleMCodeCommand(mcodeSubcommand, process.argv.slice(4));
+      process.exit(mcodeResult);
+      break;
+    }
+
+    case 'muse-code': {
+      const museCodeSubcommand = process.argv[3];
+      const museCodeResult = await handleMuseCodeCommand(museCodeSubcommand, process.argv.slice(4));
+      process.exit(museCodeResult);
+      break;
+    }
+
+    case 'atomcode': {
+      const atomcodeSubcommand = process.argv[3];
+      const atomcodeResult = await handleAtomCodeCommand(atomcodeSubcommand, process.argv.slice(4));
+      process.exit(atomcodeResult);
       break;
     }
 
@@ -1944,24 +2609,18 @@ async function main() {
     }
 
     case 'hook': {
-      // IO discipline: this case is the entry point to the hook execution path.
-      // Once hookCommand is invoked, src/shared/hook-io.ts owns all
-      // stdout/stderr/exit. The pre-hookCommand error paths below (missing args,
-      // worker failed to start) are CLI-style: console.error + exit 1 is
-      // acceptable because they occur BEFORE the buffered window opens.
-      const platform = process.argv[3];
-      const event = process.argv[4];
-      if (!platform || !event) {
-        console.error('Usage: claude-mem hook <platform> <event>');
-        console.error('Platforms: claude-code, codex, cursor, antigravity-cli, raw');
-        console.error('Events: context, session-init, observation, summarize, user-message');
-        process.exit(1);
+      // A pre-#5085 Antigravity install left a PreToolUse entry in
+      // ~/.gemini/config/hooks.json pointing at this binary; the current
+      // adapter answers it with no `decision`, so agy denies every tool call
+      // until the file is migrated (#5665). Heal it on the way in — a no-op
+      // when the file is current, missing, or corrupt.
+      if (process.argv[3] === 'antigravity-cli') {
+        healStaleAntigravityHooksConfig();
       }
-
-      const { restoreHookOriginalCwd } = await import('../cli/hook-original-cwd.js');
-      restoreHookOriginalCwd();
-      const { hookCommand } = await import('../cli/hook-command.js');
-      await hookCommand(platform, event);
+      // Shared with the hook-only bundle (src/cli/hook-entry.ts), which the
+      // launcher and bun-runner.js run for `hook` when the plugin ships it.
+      const { runHookSubcommand } = await import('../cli/run-hook-subcommand.js');
+      await runHookSubcommand(process.argv[3], process.argv[4]);
       break;
     }
 
@@ -1994,17 +2653,16 @@ async function main() {
     }
 
     case 'adopt': {
+      rejectUnknownCliFlags(commandArgs, 'Usage: adopt [--dry-run] [--branch <branch>] [--cwd <path>]', ['--dry-run'], ['--branch', '--cwd']);
       const dryRun = process.argv.includes('--dry-run');
-      const branchIndex = process.argv.indexOf('--branch');
-      const branchValue = branchIndex !== -1 ? process.argv[branchIndex + 1] : undefined;
-      if (branchIndex !== -1 && (!branchValue || branchValue.startsWith('--'))) {
+      const branchValue = cliFlagValue(process.argv, '--branch');
+      if (branchValue === null) {
         console.error('Usage: adopt [--dry-run] [--branch <branch>] [--cwd <path>]');
         process.exit(1);
       }
       const onlyBranch = branchValue;
-      const cwdIndex = process.argv.indexOf('--cwd');
-      const cwdValue = cwdIndex !== -1 ? process.argv[cwdIndex + 1] : undefined;
-      if (cwdIndex !== -1 && (!cwdValue || cwdValue.startsWith('--'))) {
+      const cwdValue = cliFlagValue(process.argv, '--cwd');
+      if (cwdValue === null) {
         console.error('Usage: adopt [--dry-run] [--branch <branch>] [--cwd <path>]');
         process.exit(1);
       }
@@ -2035,6 +2693,7 @@ async function main() {
       // `project merge <from> <into> [--dry-run]` (plan-20 step 2): fold one
       // project's memory into another, sync-safe and non-destructive. Runs
       // inside the worker when one is up, so the Chroma patch can land.
+      rejectUnknownCliFlags(commandArgs, 'Usage: project merge <from> <into> [--dry-run]', ['--dry-run']);
       const [projectSubcommand, from, into] = process.argv.slice(3).filter(arg => !arg.startsWith('--'));
       if (projectSubcommand !== 'merge' || !from || !into) {
         console.error('Usage: project merge <from> <into> [--dry-run]');
@@ -2054,6 +2713,7 @@ async function main() {
     }
 
     case 'cleanup': {
+      rejectUnknownCliFlags(commandArgs, 'Usage: cleanup [--dry-run]', ['--dry-run']);
       const dryRun = process.argv.includes('--dry-run');
       const counts = runOneTimeV12_4_3Cleanup(undefined, { dryRun });
       const tag = dryRun ? '(dry-run, no changes made)' : '(applied)';
@@ -2070,13 +2730,32 @@ async function main() {
       process.exit(0);
     }
 
-    case '--daemon':
-    default: {
+    case '--help':
+    case '-h': {
+      printWorkerServiceUsage();
+      process.exit(0);
+    }
+
+    // No command is a daemon boot too; anything unrecognised is a usage error,
+    // never a foreground worker (#5490).
+    case undefined:
+    case '--daemon': {
+      // Worker startup also migrates stale Antigravity hooks.json entries
+      // left by an in-place upgrade (#5665); see the `hook` case.
+      healStaleAntigravityHooksConfig();
+
       // Before anything below spawns a child (the reclaim probes, the
       // supervisor, chroma-mcp), stand in claude-mem's data dir rather than
       // whatever cwd this daemon was launched with (#3706; EPERM on
       // cross-spawn's chdir-back from an ACL-locked cwd).
       pinDaemonWorkingDirectory();
+
+      // A port typo is a boot failure: binding the default port instead would
+      // start a worker that no client configured with this setting can reach.
+      const port = workerPortOr(message => {
+        logger.failure('SYSTEM', 'Invalid worker port — fix CLAUDE_MEM_WORKER_PORT', { error: message });
+        process.exit(WORKER_BOOT_FAILED_EXIT_CODE);
+      });
 
       // A host and port the system refuses to bind (EACCES / EADDRNOTAVAIL)
       // is a boot failure, never a duplicate: no other worker holds the port
@@ -2172,6 +2851,13 @@ async function main() {
         // supervising caller see a dead boot instead of a silent "success".
         process.exit(WORKER_BOOT_FAILED_EXIT_CODE);
       });
+      break;
+    }
+
+    default: {
+      console.error(`Unknown command: ${command}`);
+      printWorkerServiceUsage();
+      process.exit(1);
     }
   }
 }
@@ -2181,16 +2867,32 @@ export interface WorkerHealthSnapshot {
   pid?: unknown;
   version?: unknown;
   uptime?: unknown;
-  workerPath?: unknown;
   dependencies?: DependencyHealthSnapshot;
+  /** The probe answer: the queue engine, Redis's status and the per-lane counts, never its address. */
   queue?: {
-    redis?: {
-      status?: string;
-      host?: string;
-      port?: number;
-      mode?: string;
-      prefix?: string;
-      error?: string;
+    engine?: string;
+    redis?: { status?: string };
+    lanes?: unknown[];
+  };
+}
+
+/**
+ * The loopback-only `/api/admin/doctor` detail that `/api/health` keeps off its
+ * unauthenticated answer: the worker's install path and the queue backend's
+ * address. `status` reads it here, on the machine that runs the worker.
+ */
+export interface WorkerDoctorSnapshot {
+  health?: {
+    workerPath?: unknown;
+    queue?: {
+      redis?: {
+        status?: string;
+        host?: string;
+        port?: number;
+        mode?: string;
+        prefix?: string;
+        error?: string;
+      };
     };
   };
 }
@@ -2201,23 +2903,12 @@ export function formatDependencyHealthHint(health: WorkerHealthSnapshot): string
     return null;
   }
 
-  const labels = dependencies.statuses.map(status => {
-    if (status.dependency === 'claude_cli' && status.kind === 'setup_required') {
-      return 'Claude CLI setup required';
-    }
-    if (status.dependency === 'codex_cli' && status.kind === 'setup_required') {
-      return 'Codex CLI setup required';
-    }
-    if (status.dependency === 'uvx' && status.kind === 'vector_search_unavailable') {
-      return 'uvx unavailable for vector search';
-    }
-    if (status.dependency === 'chroma' && status.kind === 'vector_search_unavailable') {
-      return 'Chroma unavailable for vector search';
-    }
-    return `${status.dependency}: ${status.kind}`;
-  });
+  // The fallback names a pair only a worker newer than this CLI can report.
+  const labels = dependencies.statuses.map(status =>
+    dependencyStatusLabels(status.dependency, status.kind)?.statusCommandHint ?? `${status.dependency}: ${status.kind}`);
 
-  return `  Dependencies: degraded (${labels.join(', ')}). Run npx claude-mem doctor or open Settings for remediation.`;
+  // doctor prints each status with its remediation; no Settings screen shows them.
+  return `  Dependencies: degraded (${labels.join(', ')}). Run npx claude-mem doctor for remediation.`;
 }
 
 /**
@@ -2227,9 +2918,9 @@ export function formatDependencyHealthHint(health: WorkerHealthSnapshot): string
  * pid/version/uptime — a degraded worker is still a RUNNING worker, so both
  * 200 and 503 payloads are returned as-is.
  */
-async function fetchWorkerHealth(port: number, timeoutMs: number): Promise<WorkerHealthSnapshot | null> {
+async function fetchWorkerHealth(timeoutMs: number): Promise<WorkerHealthSnapshot | null> {
   try {
-    const response = await fetchWithTimeout(`http://${formatHostForUrl(getWorkerHost())}:${port}/api/health`, {}, timeoutMs);
+    const response = await fetchWithTimeout(buildWorkerUrl('/api/health'), {}, timeoutMs);
     return await response.json() as WorkerHealthSnapshot;
   } catch {
     // [ANTI-PATTERN IGNORED]: health probe — connection refused/timeout IS the "worker not running" answer, polled on every status check; logging would spam. null is the documented recovery value the callers branch on.
@@ -2238,18 +2929,33 @@ async function fetchWorkerHealth(port: number, timeoutMs: number): Promise<Worke
 }
 
 /**
- * Print BullMQ queue detail from an already-fetched /api/health snapshot.
- * A degraded worker answers 503 but still includes the queue block, and
- * `status` already treats that worker as running — so this must not
- * re-fetch and bail on a non-2xx response (which hid the queue detail
- * behind "BullMQ health unavailable (HTTP 503)"). Reusing the snapshot in
- * hand keeps the output consistent with what `status` just reported.
+ * Fetch the loopback-only detail `status` prints beside the probe answer.
+ * Returns null when the route is unreachable or refuses a remote `--worker-url`
+ * (it is localhost-only), so `status` keeps working against a remote worker.
+ * `workerHttpRequest` carries the local API token when the operator set one.
  */
-function printQueueStatusIfBullMq(health: WorkerHealthSnapshot): void {
+async function fetchWorkerDoctor(timeoutMs: number): Promise<WorkerDoctorSnapshot | null> {
+  try {
+    const response = await workerHttpRequest('/api/admin/doctor', { timeoutMs });
+    if (!response.ok) return null;
+    return await response.json() as WorkerDoctorSnapshot;
+  } catch {
+    // [ANTI-PATTERN IGNORED]: an optional detail fetch — any failure means the two detail lines are omitted, and every `status` run already logs what it has.
+    return null;
+  }
+}
+
+/**
+ * Print BullMQ queue detail from the loopback-only doctor snapshot. The queue
+ * address is part of the deployment, not probe state, so `/api/health` no
+ * longer carries it; `/api/admin/doctor` is reachable from the machine that
+ * runs `status`, and a remote `--worker-url` simply omits the line.
+ */
+function printQueueStatusIfBullMq(doctor: WorkerDoctorSnapshot | null): void {
   if (SettingsDefaultsManager.get('CLAUDE_MEM_QUEUE_ENGINE').trim().toLowerCase() !== 'bullmq') {
     return;
   }
-  const redis = health.queue?.redis;
+  const redis = doctor?.health?.queue?.redis;
   if (!redis) {
     return;
   }

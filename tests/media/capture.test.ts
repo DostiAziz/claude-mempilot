@@ -15,6 +15,7 @@ import { SessionManager } from '../../src/services/worker/SessionManager.js';
 import { MEDIA_LIMITS, MediaError } from '../../src/shared/media-contract.js';
 import { captureObservationMedia } from '../../src/services/media/capture.js';
 import { logger } from '../../src/utils/logger.js';
+import { boundObservationDispatch, LOCAL_EVENT_MAX_BYTES } from '../../src/shared/media-ingress.js';
 
 const SCRATCH = join(import.meta.dir, '../../.scratch');
 const FLAG = 'CLAUDE_MEM_MEDIA_CAPTURE_ENABLED';
@@ -81,6 +82,8 @@ const SHAPES: Record<string, () => unknown> = {
   // the MIME is `file.type`, with originalSize/dimensions beside the bytes.
   claude_read_base64: () => realReadImageResult(pngB64, 'image/png'),
   mcp_base64: () => JSON.stringify({ content: [{ type: 'text', text: 'Browser tab: 1' }, { type: 'image', data: pngB64, mimeType: 'image/png' }] }),
+  mcp_json_whitespace: () => ' \r\n\t' + JSON.stringify({ content: [{ type: 'image', data: pngB64, mimeType: 'image/png' }] }),
+  nested_json_whitespace: () => ({ stdout: ' \r\n\t' + JSON.stringify({ content: [{ type: 'image', data: pngB64, mimeType: 'image/png' }] }) }),
   openai_data_url: () => ({ content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + pngB64 } }] }),
 };
 
@@ -108,7 +111,7 @@ describe('capture at the common ingest boundary', () => {
       expect(observation.mediaEventKey).toMatch(/^[0-9a-f]{64}$/);
       const metadata = media.getMetadata(ref.id);
       expect(metadata.state).toBe('ready');
-      expect(metadata.viewer!.byteLength).toBeLessThanOrEqual(MEDIA_LIMITS.maxCanonicalBytes);
+      expect(metadata.viewer!.byteLength).toBeLessThanOrEqual(MEDIA_LIMITS.maxEncodedCanonicalBytes);
       expect(metadata.llm!.byteLength).toBeLessThanOrEqual(MEDIA_LIMITS.maxDerivativeBytes);
       for (const variant of ['viewer', 'llm'] as const) {
         expect((await sharp(await media.readVariant(ref.id, variant)).metadata()).format).toBe('webp');
@@ -135,6 +138,69 @@ describe('capture at the common ingest boundary', () => {
     expect(observation.tool_input).toContain('screenshot');
   });
 
+  for (const unsupported of [false, true]) {
+    it(`captures the valid screenshot after a rejected first image (unsupported=${unsupported})`, async () => {
+      const rejectedBytes = 'A'.repeat(MEDIA_LIMITS.maxInlineEncodedBytes + (unsupported ? 0 : 4));
+      const body = boundObservationDispatch({ tool_name: 'mcp__browser__screenshot', tool_input: {}, tool_response: { content: [
+        { type: 'image', data: rejectedBytes, mimeType: unsupported ? 'image/gif' : 'image/png' },
+        { type: 'text', text: 'The second image is the useful screenshot.' },
+        { type: 'image', data: pngB64, mimeType: 'image/png' },
+      ] } });
+      const wire = JSON.stringify(body);
+      expect(Buffer.byteLength(wire)).toBeLessThan(LOCAL_EVENT_MAX_BYTES);
+      expect(wire).not.toContain(rejectedBytes);
+      expect(wire).toContain(pngB64);
+      const observation = await ingest(body.tool_response);
+      expect(observation.mediaRefs).toHaveLength(1);
+      const [ref] = observation.mediaRefs;
+      expect((await sharp(await media.readVariant(ref.id, 'viewer')).metadata()).format).toBe('webp');
+      expect(observation.tool_response).toContain('The second image is the useful screenshot.');
+      const row = db.prepare('SELECT tool_response FROM tool_uses WHERE tool_use_id=?').get('toolu_media_1') as any;
+      noBytes(row.tool_response);
+      expect(row.tool_response).not.toContain(rejectedBytes);
+      expect(row.tool_response).toContain(ref.id);
+    });
+  }
+
+  const rejectedShapes = {
+    anthropic: () => ({ type: 'image', source: { type: 'base64', media_type: 'image/gif', data: pngB64 } }),
+    read: () => realReadImageResult(pngB64, 'image/gif'),
+    mcp: () => ({ type: 'image', data: pngB64, mimeType: 'image/gif' }),
+    openai: () => ({ type: 'image_url', image_url: { url: 'data:image/gif;base64,' + pngB64 } }),
+  };
+  for (const [shape, rejected] of Object.entries(rejectedShapes)) {
+    it(`keeps the rejected ${shape} image separate from the next retained image after dispatch`, async () => {
+      const body = boundObservationDispatch({ tool_response: { content: [
+        rejected(), { type: 'image', data: otherB64, mimeType: 'image/png' },
+      ] } });
+      const observation = await ingest(body.tool_response);
+      const stored = JSON.parse(observation.tool_response);
+      expect(stored.content[0].media_status).toEqual({ version: 1, state: 'rejected', code: 'unsupported_format', inspection: 'uninspected', label: 'event1_image1' });
+      expect(observation.mediaRefs).toHaveLength(1);
+      const [ref] = observation.mediaRefs;
+      expect(ref.label).toBe('event1_image2');
+      expect(stored.content[1].media_status).toMatchObject({ state: 'retained', id: ref.id, label: ref.label });
+      const attachment = db.prepare('SELECT provenance FROM media_attachments WHERE id=?').get(ref.id) as any;
+      expect(JSON.parse(attachment.provenance)).toMatchObject({ source_index: 1, source_pointer: '/tool_response/content/1' });
+      const row = db.prepare('SELECT tool_response FROM tool_uses WHERE tool_use_id=?').get('toolu_media_1') as any;
+      expect(row.tool_response).toBe(observation.tool_response);
+    });
+  }
+
+  it('a rejected private image does not hide the following public image by reusing its label', async () => {
+    const body = boundObservationDispatch({ tool_response: { content: [
+      { type: 'text', text: '<private>' }, rejectedShapes.mcp(),
+      { type: 'text', text: '</private> Public screenshot follows.' },
+      { type: 'image', data: otherB64, mimeType: 'image/png' },
+    ] } });
+    const observation = await ingest(body.tool_response);
+    expect(observation.mediaRefs).toHaveLength(1);
+    expect(observation.mediaRefs[0].label).toBe('event1_image2');
+    expect(observation.tool_response).toContain('Public screenshot follows.');
+    expect(observation.tool_response).not.toContain('unsupported_format');
+    expect(count('SELECT COUNT(*) n FROM media_attachments')).toBe(1);
+  });
+
   it('disabled capture (the default) stores nothing and leaves an honest disabled descriptor', async () => {
     process.env[FLAG] = 'false';
     const observation = await ingest(anthropic());
@@ -143,6 +209,16 @@ describe('capture at the common ingest boundary', () => {
     noBytes(observation.tool_response);
     expect(count('SELECT COUNT(*) n FROM media_attachments')).toBe(0);
     expect(existsSync(media.root)).toBe(false);
+  });
+
+  it('disabled capture elides image bytes inside whitespace-prefixed JSON strings', async () => {
+    process.env[FLAG] = 'false';
+    const observation = await ingest(SHAPES.nested_json_whitespace());
+    noBytes(observation.tool_response);
+    expect(observation.mediaFailures).toEqual([{ version: 1, state: 'disabled', code: 'converter_disabled', inspection: 'uninspected', label: 'event1_image1' }]);
+    const row = db.prepare('SELECT tool_response FROM tool_uses WHERE tool_use_id=?').get('toolu_media_1') as any;
+    noBytes(row.tool_response);
+    expect(count('SELECT COUNT(*) n FROM media_attachments')).toBe(0);
   });
 
   it('an image inside a <private> region spanning content blocks is never captured', async () => {
@@ -202,6 +278,42 @@ describe('capture at the common ingest boundary', () => {
 
 describe('trusted Read file locators', () => {
   const readEvent = (filePath: string, toolName = 'Read') => ingest({ type: 'image', file: { path: filePath } }, { toolName, toolInput: { file_path: filePath } });
+
+  for (const spelling of ['absolute-input', 'absolute-result', 'normalized-relative']) {
+    it(`keeps an unchanged Read redelivery with equivalent path spellings (${spelling})`, async () => {
+      const source = join(dir, 'project', 'same.png');
+      writeFileSync(source, png);
+      const inputPath = spelling === 'absolute-input' ? source : 'same.png';
+      const resultPath = spelling === 'absolute-result' ? source
+        : spelling === 'normalized-relative' ? './same.png' : 'same.png';
+      const deliver = () => ingest({ type: 'image', file: { path: resultPath } },
+        { toolName: 'Read', toolInput: { file_path: inputPath } });
+      const first = await deliver();
+      expect(first.mediaRefs).toHaveLength(1);
+
+      const repeated = await deliver();
+      expect(repeated.mediaRefs).toEqual(first.mediaRefs);
+      expect(repeated.mediaFailures).toBeUndefined();
+      expect(JSON.parse(repeated.tool_response).media_status).toMatchObject({
+        state: 'retained', id: first.mediaRefs[0].id,
+      });
+      expect(count('SELECT COUNT(*) n FROM media_attachments')).toBe(1);
+      const stored = db.prepare('SELECT tool_response FROM tool_uses WHERE tool_use_id=?').get('toolu_media_1') as any;
+      expect(stored.tool_response).toContain(first.mediaRefs[0].id);
+      expect(stored.tool_response).not.toContain('unsupported_source');
+    });
+  }
+
+  it('rejects a Read redelivery that names a different file with identical bytes', async () => {
+    writeFileSync(join(dir, 'project', 'first.png'), png);
+    writeFileSync(join(dir, 'project', 'other.png'), png);
+    const first = (await readEvent('first.png')).mediaRefs[0];
+    const repeated = await readEvent('other.png');
+    expect(repeated.mediaRefs).toBeUndefined();
+    expect(repeated.mediaFailures[0]).toMatchObject({ code: 'unsupported_source' });
+    expect(media.getMetadata(first.id).state).toBe('ready');
+    expect(count('SELECT COUNT(*) n FROM media_attachments')).toBe(1);
+  });
 
   it('captures a regular project file, and the canonical survives source removal with a rebuildable derivative', async () => {
     const source = join(dir, 'project', 'shot.png');
@@ -339,6 +451,34 @@ describe('durable identity, replay and restart', () => {
 });
 
 describe('interruption, deletion and cleanup', () => {
+  it('does not restore raw tool data or queue an observation after deletion during media conversion', async () => {
+    let entered!: () => void;
+    let release!: () => void;
+    const converting = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const paused = new MediaStore(db, join(dir, 'data'), async (bytes, mimeType, recipe) => {
+      entered();
+      await blocked;
+      return convertMedia(bytes, mimeType, recipe);
+    });
+    wire(sessions, paused);
+
+    const pending = ingest(anthropic());
+    await converting;
+    const session = db.prepare(`
+      SELECT id, memory_session_id FROM sdk_sessions WHERE content_session_id = 'media-session'
+    `).get() as { id: number; memory_session_id: string };
+    db.transaction(() => {
+      sessions.markSessionDeleted('claude', 'media-session', session.memory_session_id);
+      db.prepare('DELETE FROM sdk_sessions WHERE id = ?').run(session.id);
+    }).immediate();
+    release();
+    await pending;
+
+    expect(count("SELECT COUNT(*) n FROM tool_uses WHERE content_session_id = 'media-session'")).toBe(0);
+    expect(queued).toHaveLength(0);
+  });
+
   it('an interrupted conversion is reconciled, its temporary files removed, then replay succeeds with the same ID', async () => {
     let release!: () => void;
     const hung = new MediaStore(db, join(dir, 'data'), async () => {
@@ -472,6 +612,49 @@ describe('status substitution leaves untouched text alone', () => {
     const original = { stdout: '{"media_status":{"label":"event1_image1"}}', nested: { media_status: { label: 'event1_image1' } } };
     const result = await captureObservationMedia(captureInput(original), media);
     expect(result.toolResponse).toBe(original);
+  });
+});
+
+// Capture is on by default, so ingest runs it for every tool event. The media
+// store is looked up only when an event holds an image: a text-only event never
+// touches media storage, and a store that cannot be reached fails that image,
+// never the event.
+describe('the media store is looked up only for an event that holds an image', () => {
+  function wireStoreGetter(getMediaStore: () => MediaStore) {
+    setIngestContext({
+      dbManager: { getSessionStore: () => sessions, getMediaStore } as any,
+      sessionManager: { queueObservation: async (_id: number, observation: any) => { queued.push(observation); } } as any,
+      eventBroadcaster: { broadcastObservationQueued: () => {} } as any,
+      ensureGeneratorRunning: async () => {},
+    });
+  }
+
+  it('a text-only event never asks for the store', async () => {
+    let lookups = 0;
+    wireStoreGetter(() => { lookups += 1; return media; });
+    const observation = await ingest({ stdout: 'build ok' }, { toolName: 'Bash', toolInput: { command: 'npm run build' } });
+    expect(lookups).toBe(0);
+    expect(observation.mediaRefs ?? []).toEqual([]);
+  });
+
+  it('an event with two images asks once and retains both', async () => {
+    let lookups = 0;
+    wireStoreGetter(() => { lookups += 1; return media; });
+    const observation = await ingest({ content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngB64 } },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: otherB64 } },
+    ] });
+    expect(lookups).toBe(1);
+    expect(observation.mediaRefs).toHaveLength(2);
+  });
+
+  it('a store that cannot be reached fails the image as storage_unavailable and still queues the event', async () => {
+    wireStoreGetter(() => { throw new Error('Database not initialized'); });
+    const observation = await ingest(anthropic());
+    expect(observation.mediaRefs ?? []).toEqual([]);
+    expect(observation.tool_response).toContain('storage_unavailable');
+    noBytes(observation.tool_response);
+    expect(count('SELECT COUNT(*) AS n FROM media_attachments')).toBe(0);
   });
 });
 

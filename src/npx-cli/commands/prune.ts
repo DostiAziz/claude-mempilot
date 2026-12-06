@@ -2,15 +2,19 @@
  * `npx claude-mem prune` — remove superseded plugin cache versions. Auto-update
  * keeps every version ever installed under the plugin cache, one runnable
  * old-version worker source per release, which wastes disk and lets a stale
- * worker act on the shared database (#4105). The installer prunes on every
- * install; this command exposes the same routine on demand, beside `doctor`.
+ * worker act on the shared database (#4105). The installer prunes when it
+ * copies a version into the cache. A Claude Code marketplace update writes
+ * the next folder itself, so the worker sweeps the same cache while it runs
+ * (#5681). This command exposes the routine on demand, beside `doctor`.
  *
  * Keeps the newest two usable versions, whatever version a live worker
  * reports, the version installed_plugins.json registers, the version the
- * worker resolver would launch, and the newest version whose dependencies are
- * complete, so it never removes the directory a running worker was launched
- * from, the one Claude Code loads, or the only copy that can still start a
- * worker. When a worker is present but its version cannot be read, every
+ * worker resolver would launch, the newest version whose dependencies are
+ * complete, and every version a running Claude Code session is still loaded
+ * from (#5970), so it never removes the directory a running worker was
+ * launched from, the one Claude Code loads, one an open session's hooks still
+ * need, or the only copy that can still start a worker. When a worker is
+ * present but its version cannot be read, every
  * version is retained. `--dry-run` reports the plan without deleting. `--keep <n>`
  * overrides how many newest usable versions to retain.
  */
@@ -19,6 +23,8 @@ import { styleText } from 'node:util';
 import { pluginCacheRootDirectory } from '../utils/paths.js';
 import {
   DEFAULT_CACHE_RETENTION,
+  describeProcessNameOverride,
+  describePrunedVersion,
   planPluginCachePrune,
   prunePluginCacheSafely,
   resolvePruneProtection,
@@ -78,12 +84,16 @@ export async function runPruneCommand(argv: string[] = []): Promise<void> {
       console.log(styleText('dim', '\nDry run — nothing was deleted.'));
       return;
     }
-    const { keep, prune } = planPluginCachePrune(root, keepCount, protectedVersions);
+    const plan = planPluginCachePrune(root, keepCount, protectedVersions);
+    const { keep, prune } = plan;
     if (protectedVersions.length > 0) {
       console.log(`  ${styleText('dim', 'Protected:')} ${protectedVersions.join(', ')} (live worker / registered install)`);
     }
     console.log(`  ${styleText('dim', 'Keep:')}      ${keep.length > 0 ? keep.join(', ') : '(none)'}`);
-    console.log(`  ${styleText('yellow', 'Would remove:')} ${prune.length > 0 ? prune.join(', ') : '(none)'}`);
+    console.log(`  ${styleText('yellow', 'Would remove:')} ${prune.length > 0 ? prune.map(version => describePrunedVersion(version, plan)).join(', ') : '(none)'}`);
+    for (const record of plan.keptByProcessNameOverride) {
+      console.log(`  ${styleText('dim', describeProcessNameOverride(record))}`);
+    }
     console.log(styleText('dim', '\nDry run — nothing was deleted.'));
     return;
   }
@@ -95,9 +105,12 @@ export async function runPruneCommand(argv: string[] = []): Promise<void> {
   }
   console.log(`  ${styleText('dim', 'Kept:')}      ${result.kept.length > 0 ? result.kept.join(', ') : '(none)'}`);
   if (result.removed.length > 0) {
-    console.log(`  ${styleText('green', 'Removed:')}   ${result.removed.join(', ')}`);
+    console.log(`  ${styleText('green', 'Removed:')}   ${result.removed.map(version => describePrunedVersion(version, result)).join(', ')}`);
   } else {
     console.log(`  ${styleText('dim', 'Removed:')}   (none)`);
+  }
+  for (const record of result.keptByProcessNameOverride) {
+    console.log(`  ${styleText('dim', describeProcessNameOverride(record))}`);
   }
   for (const failure of result.failed) {
     console.log(`  ${styleText('yellow', '!')} Could not remove ${failure.version}: ${failure.reason}`);

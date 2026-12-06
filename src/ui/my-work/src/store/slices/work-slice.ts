@@ -1,12 +1,19 @@
 // The active source's model: fixtures in sample mode, real records otherwise (spec §12). Every page reads it from
 // here; live requests change only through their data source, never in the browser.
 import { SAMPLE_REQUESTS, SaveRefusedError, assertConsistentRequest, type Request } from '../../data.ts'
-import { freshlyUpdatedRequestIds } from '../../live/update-queue.ts'
+import { canContinueConversations } from '../../live/conversation-continuation.ts'
+import { freshlyUpdatedRequestIds, requestChanges } from '../../live/update-queue.ts'
 import type { WorkDataSource, WorkModel } from '../../live/work-data-source.ts'
 import type { SliceCreator } from '../create-store.ts'
-import type { WorkSlice } from '../store-types.ts'
+import type { WorkReadResult, WorkSlice } from '../store-types.ts'
 
-/** How long a changed request's card shows "Just updated". */
+/**
+ * How long a changed request shows "Just updated": past the glow a layout may still play, twice at 1.6s (index.css
+ * .just-updated, 3.2s; My Work's own cards and rows show the still mark instead), and past the List's split-flap riffle
+ * into a new status (components/request-rows.tsx ListStatus; the longest label, "Done, not checked", lands after 23
+ * flaps of 55ms, 1.3s), so the tiles rest on the word before the badge returns. Cards and the List, By agent and Team
+ * rows show their still mark for the same time.
+ */
 const FRESHLY_UPDATED_FOR_MS = 4000
 /** The sample demo: the wireframe agent finishes this long after the page opens, so the status flip can be seen. */
 const SAMPLE_DEMO_FLIP_AFTER_MS = 7000
@@ -24,17 +31,26 @@ export const createWorkSlice: SliceCreator<WorkSlice> = (set, get) => {
   const showModel = (model: WorkModel) => {
     const previous = get().work.load
     const changedIds = previous.state === 'loaded' ? new Set(freshlyUpdatedRequestIds(previous.model.requests, model.requests)) : new Set<string>()
+    const changes = previous.state === 'loaded' ? requestChanges(previous.model.requests, model.requests, Date.now()) : []
+    // A state move is an update too, even where the source carries no fingerprint (the sample).
+    for (const change of changes) changedIds.add(change.requestId)
     modelsShown++
     set((state) => {
       state.work.load = { state: 'loaded', model }
       state.work.connection = model.connection
       if (changedIds.size > 0) state.work.freshlyUpdatedIds = changedIds
+      // A change whose request left the model (grouped into an overall request, or removed) would open nothing.
+      const newest = changes[0] ?? state.work.latestChange
+      const latestChange = newest && model.requests.some((request) => request.id === newest.requestId) ? newest : null
+      if (latestChange !== state.work.latestChange) state.work.latestChange = latestChange
     })
     if (changedIds.size > 0) {
       clearTimeout(freshTimer)
       freshTimer = setTimeout(() => set((state) => { state.work.freshlyUpdatedIds = new Set() }), FRESHLY_UPDATED_FOR_MS)
     }
     get().reconcileOpenRequest()
+    get().reconcileFocusChoice()
+    get().reconcileRequestsDetails()
   }
 
   const activeSource = (what: string) => {
@@ -42,17 +58,24 @@ export const createWorkSlice: SliceCreator<WorkSlice> = (set, get) => {
     return source
   }
 
-  /** Reads the model. A live model that arrived during the read is newer and wins; a failure never replaces shown work. */
-  const read = async () => {
+  /**
+   * Reads the model. A live model that arrived during the read is newer and wins; a failure never replaces shown work.
+   * Answers whether it read, so a screen's Try again can say so (components/request-read-errors.tsx).
+   */
+  const read = async (): Promise<WorkReadResult> => {
     const reading = activeSource('read work from')
     const thisSession = session
     const shownBefore = modelsShown
     try {
       const model = await reading.loadWorkModel()
-      if (session === thisSession && modelsShown === shownBefore) showModel(model)
+      if (session !== thisSession) return { read: true }
+      if (modelsShown === shownBefore) showModel(model)
+      // The screen now shows what the worker holds, so a save's failed follow-up read no longer leaves it behind.
+      if (get().work.readAfterSaveFailure !== null) set((state) => { state.work.readAfterSaveFailure = null })
+      return { read: true }
     } catch (error) {
-      if (session !== thisSession || get().work.load.state === 'loaded') return
-      set((state) => { state.work.load = { state: 'failed', error: messageOf(error) } })
+      if (session === thisSession && get().work.load.state !== 'loaded') set((state) => { state.work.load = { state: 'failed', error: messageOf(error) } })
+      return { read: false, error: messageOf(error) }
     }
   }
 
@@ -63,7 +86,7 @@ export const createWorkSlice: SliceCreator<WorkSlice> = (set, get) => {
   const showSaved = async (saved: WorkModel, shownBeforeSave: number) => {
     if (modelsShown === shownBeforeSave) {
       showModel(saved)
-      set((state) => { state.work.refreshError = null })
+      set((state) => { state.work.readAfterSaveFailure = null })
       return
     }
     const thisSession = session
@@ -72,10 +95,10 @@ export const createWorkSlice: SliceCreator<WorkSlice> = (set, get) => {
       const model = await activeSource('read work from').loadWorkModel()
       if (session !== thisSession) return
       if (modelsShown === shownBeforeRead) showModel(model)
-      set((state) => { state.work.refreshError = null })
+      set((state) => { state.work.readAfterSaveFailure = null })
     } catch (error) {
       if (session !== thisSession) return
-      set((state) => { state.work.refreshError = `Saved. Reading the latest work after it failed: ${messageOf(error)}` })
+      set((state) => { state.work.readAfterSaveFailure = messageOf(error) })
     }
   }
 
@@ -97,7 +120,7 @@ export const createWorkSlice: SliceCreator<WorkSlice> = (set, get) => {
   }
 
   return {
-    work: { load: { state: 'loading' }, connection: null, freshlyUpdatedIds: new Set(), sourceKind: null, refreshError: null },
+    work: { load: { state: 'loading' }, connection: null, freshlyUpdatedIds: new Set(), latestChange: null, sourceKind: null, readAfterSaveFailure: null },
 
     startWorkSource: (nextSource) => {
       const thisSession = ++session
@@ -119,21 +142,39 @@ export const createWorkSlice: SliceCreator<WorkSlice> = (set, get) => {
 
     retryWorkRead: async () => {
       if (get().work.load.state === 'failed') set((state) => { state.work.load = { state: 'loading' } })
-      await read()
+      return read()
     },
 
-    receiveWorkModel: showModel,
+    loadRequestDetail: (request, options) => {
+      const reading = activeSource('read request detail from')
+      if (request.detailLoaded !== false || !reading.loadRequestDetail) return Promise.resolve(request)
+      return reading.loadRequestDetail(request.id, request.detailRevision ?? request.contentFingerprint, options)
+    },
+
+    // A model from the live feed that arrives after a save's follow-up read failed is the worker's newer work, past the
+    // save, so the screen is no longer behind and the notice goes (bits.tsx ReadAfterSaveNotice).
+    receiveWorkModel: (model) => {
+      showModel(model)
+      if (get().work.readAfterSaveFailure !== null) set((state) => { state.work.readAfterSaveFailure = null })
+    },
 
     // A heartbeat that changes nothing re-renders nothing.
     receiveConnection: (connection) => {
       const shown = get().work.connection
-      if (shown && shown.state === connection.state && shown.label === connection.label && shown.detail === connection.detail && shown.tooltip === connection.tooltip) return
+      const sameSync = shown?.sync?.state === connection.sync?.state && shown?.sync?.label === connection.sync?.label
+        && shown?.sync?.detail === connection.sync?.detail && shown?.sync?.tone === connection.sync?.tone
+      if (shown && sameSync && shown.state === connection.state && shown.label === connection.label && shown.detail === connection.detail && shown.tooltip === connection.tooltip) return
       set((state) => { state.work.connection = connection })
     },
 
-    setRequestChecked: (requestId, checked, expectedFingerprint) =>
+    setRequestChecked: (requestId, checked, expectedFingerprint, expectedReviewHash) =>
       // Sample fixtures carry no fingerprint and the sample source ignores it; the local source refuses an empty one.
-      saving('save the check to', (to) => to.setRequestChecked(requestId, expectedFingerprint ?? '', checked), (result) => 'model' in result ? result.model : null),
+      saving('save the check to', (to) => to.setRequestChecked(requestId, expectedFingerprint ?? '', checked, expectedReviewHash), (result) => 'model' in result ? result.model : null),
+
+    answerRequestSuggestion: (suggestion, action) => saving('answer the suggestion in', (to) => {
+      if (!to.answerRequestSuggestion) throw new Error('Request suggestions are unavailable in this viewer.')
+      return to.answerRequestSuggestion(suggestion, action)
+    }, (result) => result.model),
 
     saveRuleChange: (change) => saving('save the rule change to', (to) => to.saveRuleChange(change), (result) => result.model),
 
@@ -142,6 +183,13 @@ export const createWorkSlice: SliceCreator<WorkSlice> = (set, get) => {
     markAgentFinished: async (agentId) => { await saving('save the agent to', (to) => to.markAgentFinished(agentId), (model) => model) },
 
     loadRulesInClaudeCode: async () => { await saving('load the rules from', (to) => to.loadRulesInClaudeCode(), (model) => model) },
+
+    refreshWork: () => activeSource('start a refresh on').refreshWork(),
+
+    conversationContinuationSource: () => {
+      const continueFrom = activeSource('continue a conversation from')
+      return canContinueConversations(continueFrom) ? continueFrom : null
+    },
 
     updateSampleRequest: (id, change) => {
       const load = get().work.load

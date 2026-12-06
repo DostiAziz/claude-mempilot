@@ -1,19 +1,24 @@
 // A read-only projection of recorded work and observation activity. A captured
 // tool call establishes its author, never the assignee or live presence.
-import { buildHumanRequests } from './request-projection.mjs';
+import { buildHumanRequests, conversationKey, originalFor } from './request-projection.mjs';
 import { goalKindOf, OWNER_GOALS_LIST, isOwnerGoalsList } from './owner-goals.mjs';
-import { buildRules, isMyRulesList } from './my-rules.mjs';
-import { buildFocusAreas, isMyFocusList, placeRequests } from './my-focus.mjs';
+import { buildRules } from './my-rules.mjs';
+import { buildFocusAreas, placeRequests } from './my-focus.mjs';
 import { isWorkProductField, productsFromFields, readProductRecords } from './work-product.mjs';
-import { agentStopFor, isAgentLifecycleList, readAgentStops } from './agent-lifecycle.mjs';
+import { agentStopFor, readAgentStops } from './agent-lifecycle.mjs';
 import { withDerivedProjects } from './session-project.mjs';
+import { observationMediaFromMetadata } from '../media/feed.js';
+import { appliedLabel, workStateItems } from './work-state-labels.mjs';
+import { GROK_BUILD_PLATFORM_SOURCE } from '../../shared/platform-source.js';
 const PROJECT_KEY = (value) => String(value ?? '').replace(/[A-Z]/g, (c) => c.toLowerCase());
-const CLOSED = new Set(['done', 'dropped', 'completed', 'failed']);
-const PLATFORMS = { codex: 'Codex', claude: 'Claude Code', 'gemini-cli': 'Gemini CLI', 'antigravity-cli': 'Antigravity CLI', kimi: 'Kimi', 'hermes-cli': 'Hermes', 'pi-agent': 'Pi' };
+// Live Gemini CLI hooks record `gemini`; the Gemini CLI importer records `gemini-cli`. Both are one host.
+const PLATFORMS = { codex: 'Codex', claude: 'Claude Code', gemini: 'Gemini CLI', 'gemini-cli': 'Gemini CLI', 'antigravity-cli': 'Antigravity CLI', [GROK_BUILD_PLATFORM_SOURCE]: 'Grok Build', kimi: 'Kimi', 'hermes-cli': 'Hermes', 'pi-agent': 'Pi' };
+export const platformLabel = (platform) => PLATFORMS[platform] ?? compactText(platform, 48) ?? 'Unassigned';
 const stamp = (value) => Number.isFinite(Number(value)) && Number(value) > 0 ? new Date(Number(value)).toISOString() : null;
 const fingerprint = (value) => JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
 const callKey = (project, list, fields) => JSON.stringify([PROJECT_KEY(project), list, fingerprint(fields)]);
 const agentKey = (platform, session, agent) => JSON.stringify(['session', platform ?? 'unknown', String(session ?? ''), agent ?? 'unidentified']);
+const lifecycleKey = (platform, session, agent) => JSON.stringify([platform ?? null, session, agent]);
 
 export function compactText(value, max = 260) {
   if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return null;
@@ -82,11 +87,23 @@ export function readAgentRecords(database, { observationLimit = 300, summaryLimi
   const calls = safeRead(database, `SELECT id, project, platform_source, agent_id, agent_type, session_db_id, memory_session_id, content_session_id, prompt_number, tool_input, created_at_epoch
     FROM tool_uses WHERE tool_name IN (SELECT DISTINCT tool_name FROM tool_uses WHERE tool_name LIKE '%work_state_write%')
     AND created_at_epoch >= ? ORDER BY id DESC LIMIT ?`, [workSinceEpoch, workCallLimit]);
-  const observations = safeRead(database, `SELECT id, project, memory_session_id, content_session_id, agent_id, agent_type, prompt_number, title, subtitle, type, created_at_epoch
+  // No migration adds observations.content_session_id; only databases from older releases have it. Selecting it on a
+  // fresh database would make safeRead return no observations at all, so a database without it reads NULL there, the
+  // same as a row whose column is empty.
+  const observationContentSession = safeRead(database, 'PRAGMA table_info(observations)').some((column) => column.name === 'content_session_id')
+    ? 'content_session_id' : 'NULL AS content_session_id';
+  const observations = safeRead(database, `SELECT id, project, memory_session_id, ${observationContentSession}, agent_id, agent_type, prompt_number, title, subtitle, type, created_at_epoch
     FROM observations ORDER BY created_at_epoch DESC, id DESC LIMIT ?`, [observationLimit]);
+  // Image refs come from their own read: safeRead turns a missing column into no rows, so a database without
+  // `metadata` then loses only its images, never its observations. Only the validated refs are kept on the row;
+  // the metadata column itself never leaves this function.
+  const withMetadata = observations.length ? safeRead(database, `SELECT id, metadata FROM observations
+    WHERE metadata IS NOT NULL AND id IN (${observations.map(() => '?')})`, observations.map((row) => row.id)) : [];
+  const mediaById = new Map(withMetadata.map((row) => [row.id, observationMediaFromMetadata(row.metadata)]).filter(([, media]) => media));
+  for (const observation of observations) if (mediaById.has(observation.id)) observation.media = mediaById.get(observation.id);
   const summaries = safeRead(database, `SELECT id, project, memory_session_id, prompt_number, request, completed, next_steps, created_at_epoch
     FROM session_summaries ORDER BY created_at_epoch DESC, id DESC LIMIT ?`, [summaryLimit]);
-  const { productCalls, productObservations, productDeliverables } = readProductRecords((sql, params) => safeRead(database, sql, params), workSinceEpoch);
+  const { productCalls, productObservations, productDeliverables } = readProductRecords((sql, params) => safeRead(database, sql, params), workSinceEpoch, 2000, { database });
   const ids = [...new Set([...calls, ...productCalls].map((call) => call.session_db_id).filter((id) => id != null))];
   const memoryIds = [...new Set([...observations, ...summaries, ...productObservations].map((row) => row.memory_session_id).filter(Boolean))];
   const predicates = [], args = [];
@@ -114,7 +131,13 @@ export function readAgentRecords(database, { observationLimit = 300, summaryLimi
   // (and, for a foreground agent, returned when it finished), and the time of
   // each subagent's latest captured tool call.
   // Only conversations whose loaded records include a subagent need it.
-  const contentIds = [...new Set([...observations, ...calls].filter((row) => row.agent_id && row.content_session_id).map((row) => row.content_session_id))];
+  // Current observations link through memory_session_id, not the optional
+  // legacy content_session_id column. Their loaded parent sessions supply it.
+  const subagentMemoryIds = new Set(observations.filter((row) => row.agent_id && row.memory_session_id).map((row) => row.memory_session_id));
+  const contentIds = [...new Set([
+    ...[...observations, ...calls].filter((row) => row.agent_id && row.content_session_id).map((row) => row.content_session_id),
+    ...sessions.filter((session) => subagentMemoryIds.has(session.memory_session_id) && session.content_session_id).map((session) => session.content_session_id),
+  ])];
   const contentArgs = contentIds.map(() => '?').join(', ');
   // Fields are pulled out in SQL: a launch response embeds the whole prompt,
   // so a truncated copy would not parse.
@@ -125,12 +148,12 @@ export function readAgentRecords(database, { observationLimit = 300, summaryLimi
     substr(coalesce(json_extract(tool_input, '$.prompt'), json_extract(tool_response, '$.prompt')), 1, 600) AS prompt
     FROM tool_uses WHERE tool_name IN ('Agent', 'Task') AND json_valid(tool_response) AND json_valid(coalesce(tool_input, '{}'))
     AND content_session_id IN (${contentArgs}) ORDER BY id DESC LIMIT 2000`, contentIds) : [];
-  const agentToolActivity = contentIds.length ? safeRead(database, `SELECT content_session_id, agent_id, MAX(created_at_epoch) AS last_epoch
-    FROM tool_uses WHERE agent_id IS NOT NULL AND content_session_id IN (${contentArgs}) GROUP BY content_session_id, agent_id`, contentIds) : [];
+  const agentToolActivity = contentIds.length ? safeRead(database, `SELECT platform_source, content_session_id, agent_id, MAX(created_at_epoch) AS last_epoch
+    FROM tool_uses WHERE agent_id IS NOT NULL AND content_session_id IN (${contentArgs}) GROUP BY platform_source, content_session_id, agent_id`, contentIds) : [];
   return { calls, observations, summaries, sessions, prompts, productCalls, productObservations, productDeliverables, agentLaunches, agentToolActivity };
 }
 
-// The parent's Agent (formerly Task) calls, by [content session, agent id].
+// The parent's Agent (formerly Task) calls, by [platform, content session, agent id].
 // A foreground call's PostToolUse fires when the subagent returns, so its row
 // is a recorded finish; an async launch only says the subagent started.
 export function readAgentLaunches(rows) {
@@ -138,11 +161,12 @@ export function readAgentLaunches(rows) {
   for (const row of rows) {
     const agentId = typeof row.agent_id === 'string' && row.agent_id ? row.agent_id : null;
     if (!agentId || !row.content_session_id) continue;
-    const key = JSON.stringify([row.content_session_id, agentId]);
+    const key = lifecycleKey(row.platform_source, row.content_session_id, agentId);
     if (launches.has(key)) continue;
     const isAsync = row.is_async === 1 || row.is_async === true || row.status === 'async_launched';
     launches.set(key, {
       toolUseId: row.id, promptNumber: row.prompt_number ?? null, launchedAtEpoch: row.created_at_epoch,
+      shared: row.shared === true,
       isAsync, returnedAtEpoch: !isAsync && row.status === 'completed' ? row.created_at_epoch : null,
       description: compactText(row.description, 160), prompt: compactText(row.prompt, 500),
     });
@@ -153,13 +177,15 @@ export function readAgentLaunches(rows) {
 function launchRequest(launch) {
   if (!launch) return null;
   const text = launch.description ?? launch.prompt;
-  return text ? { text, source: 'agent-launch', sourceId: launch.toolUseId, url: `/api/work-view/evidence/tool-use/${launch.toolUseId}` } : null;
+  return text ? { text, source: 'agent-launch', sourceId: launch.shared ? null : launch.toolUseId, url: launch.shared ? null : `/api/work-view/evidence/tool-use/${launch.toolUseId}` } : null;
 }
 
-export function buildAgentView(state, records, { now = Date.now(), workLimit = 240, activityLimit = 160, recentMs = 15 * 60 * 1000, titleCache = {}, ledger = null } = {}) {
+export const DEFAULT_RECENT_ACTIVITY_MS = 15 * 60 * 1000;
+
+export function buildAgentView(state, records, { now = Date.now(), workLimit = 240, activityLimit = 160, recentMs = DEFAULT_RECENT_ACTIVITY_MS, titleCache = {}, ledger = null, onProductFile = null, workStateLabels = null, localFiles = true, getProjectRoot } = {}) {
   const { calls = [], observations = [], summaries = [], sessions = [], prompts = [], agentLaunches = [], agentToolActivity = [] } = records;
   const launches = readAgentLaunches(agentLaunches);
-  const lastToolEpochs = new Map(agentToolActivity.map((row) => [JSON.stringify([row.content_session_id, row.agent_id]), Number(row.last_epoch) || 0]));
+  const lastToolEpochs = new Map(agentToolActivity.map((row) => [lifecycleKey(row.platform_source, row.content_session_id, row.agent_id), Number(row.last_epoch) || 0]));
   const stops = readAgentStops(state);
   const sessionsById = new Map(sessions.map((session) => [session.id, session]));
   const sessionsByMemory = new Map(sessions.filter((session) => session.memory_session_id).map((session) => [session.memory_session_id, session]));
@@ -240,10 +266,10 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     const platform = session?.platform_source ?? null;
     const id = session ? agentKey(platform, session.id, agentId) : JSON.stringify([owner ? 'owner' : 'unassigned', PROJECT_KEY(project), owner, agentId]);
     if (!groups.has(id)) {
-      const platformLabel = PLATFORMS[platform] ?? compactText(platform, 48) ?? 'Unassigned';
+      const label = platformLabel(platform);
       groups.set(id, {
         id, kind: session ? 'session' : owner ? 'recorded-owner' : 'unassigned',
-        label: session ? platformLabel : owner ? compactText(owner, 70) : 'Unassigned work',
+        label: session ? label : owner ? compactText(owner, 70) : 'Unassigned work',
         platformSource: platform, agentId, agentType,
         sessionId: session?.id ?? null, contentSessionId: session?.content_session_id ?? null,
         sessionTitle: compactText(session?.custom_title, 120), recordedSessionStatus: session?.status ?? null,
@@ -255,7 +281,7 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
         // sets agent_id only inside a subagent; other hosts (Codex) also tag
         // the main thread, so their groups keep the per-prompt layout.
         isSubagent: Boolean(session && agentId && platform === 'claude'),
-        launch: session && agentId ? launches.get(JSON.stringify([session.content_session_id, agentId])) ?? null : null,
+        launch: session && agentId ? launches.get(lifecycleKey(platform, session.content_session_id, agentId)) ?? null : null,
         work: [], activity: [], lastActivityEpoch: 0,
       });
     }
@@ -273,7 +299,8 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     const original = prompt ? { source: 'user-prompt', sourceId: prompt.id, url: `/api/work-view/evidence/prompt/${prompt.id}` } : null;
     if (summary && readableRequest(summary.request)) return { key, text: readableRequest(summary.request), source: 'session-summary-request', sourceId: summary.id, url: `/api/work-view/evidence/summary/${summary.id}`, original };
     if (prompt && readableRequest(prompt.prompt_text)) return { key, text: readableRequest(prompt.prompt_text), ...original };
-    if ((number == null || number <= 1) && readableRequest(session.user_prompt)) return { key, text: readableRequest(session.user_prompt), source: 'session-initial-request', sourceId: session.id, url: `/api/work-view/evidence/session/${session.id}` };
+    const opening = readableRequest(Object.hasOwn(session, 'sharedOpeningPrompt') ? session.sharedOpeningPrompt : session.user_prompt);
+    if ((number == null || number <= 1) && opening) return { key, text: opening, source: 'session-initial-request', sourceId: session.sharedOnly ? null : session.id, url: session.sharedOnly ? null : `/api/work-view/evidence/session/${session.id}` };
     return null;
   }
 
@@ -283,16 +310,13 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     activity.push({ ...entry, agentGroupId: group.id });
   }
 
-  const candidates = state.lists.filter((list) => !isOwnerGoalsList(list.name) && !isMyRulesList(list.name) && !isMyFocusList(list.name) && !isAgentLifecycleList(list.name)).flatMap((list) => [
-    ...list.tasks.map((task) => ({ ...task, list, recordKind: 'task' })),
-    ...(Object.keys(list.fields).some((key) => key !== 'task') ? [{ id: list.id, name: list.name, fields: list.fields, status: list.status, isOpen: !CLOSED.has(list.status), updatedAtEpoch: list.stateUpdatedAtEpoch, latestEntryId: state.events.find((event) => event.listId === list.id && event.task === null)?.id ?? 0, list, recordKind: 'list' }] : []),
-  ]).sort((a, b) => b.updatedAtEpoch - a.updatedAtEpoch).slice(0, workLimit);
+  const candidates = workStateItems(state).sort((a, b) => b.updatedAtEpoch - a.updatedAtEpoch).slice(0, workLimit);
 
   function uniqueCall(event) {
     const matches = (callsByKey.get(callKey(event.originProject ?? event.project, event.listName, event.fields)) ?? [])
       .filter((call) => Math.abs(call.created_at_epoch - event.atEpoch) <= 5000);
     // Repeated identical writes are deliberately left unlinked when ambiguous.
-    return matches.length === 1 ? matches[0] : null;
+    return matches.length === 1 ? matches[0] : records.sharedAttributions?.get(event.id) ?? null;
   }
   const eventsByItem = new Map();
   for (const event of state.events) {
@@ -318,25 +342,35 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     const explicitRequest = fieldText(item.fields, ['request', 'human_request', 'user_request'], 500);
     const requestKey = confirmedRequestKey(session, call?.prompt_number);
     const request = { ...(explicitRequest ?? requestFor(session, call?.prompt_number) ?? { text: compactText(item.name, 500), source: item.recordKind === 'task' ? 'task-label' : 'list-label', sourceId: item.id, url: null }), key: requestKey };
-    const next = fieldText(item.fields, ['next_step', 'nextStep', 'next', 'next_action', 'remaining', 'pending', 'then_run']);
-    const outcome = fieldText(item.fields, ['outcome', 'result', 'completed', 'verified', 'verification']);
+    // Jev's label (work-state-labels.mjs) names the field an agent used when none of the usual names holds it,
+    // and the state its notes describe when the recorded status is a claim a quiet agent left behind.
+    const labeled = appliedLabel(item, workStateLabels?.labels);
+    const jevField = (name) => { const found = name ? fieldText(item.fields, [name]) : null; return found ? { ...found, pickedBy: 'jev' } : null; };
+    const next = fieldText(item.fields, ['next_step', 'nextStep', 'next', 'next_action', 'remaining', 'pending', 'then_run']) ?? jevField(labeled.nextField);
+    const outcome = fieldText(item.fields, ['outcome', 'result', 'completed', 'verified', 'verification']) ?? jevField(labeled.resultField);
     const progress = fieldText(item.fields, ['human_summary', 'summary', 'progress', 'phase', 'stage', 'status_note']);
     const entry = {
       id: item.id, kind: 'work-state', recordKind: item.recordKind, title: compactText(item.name, 160),
       project: item.list.project, listId: item.list.id, listName: item.list.name, taskId: item.recordKind === 'task' ? item.id : null,
       status: item.status, statusExplicit: Object.hasOwn(item.fields, 'status'), isOpen: item.isOpen, request, nextStep: next, outcome, progress, owner,
+      judgedStatus: labeled.judgedStatus, judgment: labeled.label ? { state: labeled.label.state, probability: labeled.label.stateP, model: labeled.label.model, at: labeled.label.at } : null,
       requestId: ['string', 'number'].includes(typeof (item.fields.request_id ?? item.list.fields.request_id)) ? String(item.fields.request_id ?? item.list.fields.request_id).trim() || null : null,
       requestText: fieldText(item.fields, ['human_request', 'request', 'user_request'], 1200)?.text ?? fieldText(item.list.fields, ['human_request', 'request', 'user_request'], 1200)?.text ?? null,
       requestStatus: typeof (item.fields.request_status ?? item.list.fields.request_status) === 'string' ? (item.fields.request_status ?? item.list.fields.request_status) : null,
       requestComplete: typeof (item.fields.request_complete ?? item.list.fields.request_complete) === 'boolean' ? (item.fields.request_complete ?? item.list.fields.request_complete) : null,
       ...metadataFor(item),
       lastUpdateAt: stamp(item.updatedAtEpoch), lastUpdateEpoch: item.updatedAtEpoch,
-      attribution: session ? { source: 'captured-work-state-call', toolUseId: call.id, sessionId: session.id, agentId: call.agent_id ?? null, meaning: linkedEvent.id === event?.id ? 'update-author' : 'latest-linked-update-author', linkedEntryId: linkedEvent.id, match: 'unique-project-list-fields-within-5s' } : { source: owner ? 'explicit-owner-field' : 'unavailable', meaning: owner ? 'recorded-assignee' : 'unknown' },
-      sourceRefs: [{ kind: 'work-state', id: event?.id ?? item.latestEntryId }, ...(call ? [{ kind: 'tool-use', id: call.id }] : [])],
+      attribution: session ? { source: call.shared ? 'synced-work-state-provenance' : 'captured-work-state-call', toolUseId: call.shared ? null : call.id, sessionId: session.id, agentId: call.agent_id ?? null, meaning: linkedEvent.id === event?.id ? 'update-author' : 'latest-linked-update-author', linkedEntryId: linkedEvent.id, match: call.shared ? 'stable-origin-entry' : 'unique-project-list-fields-within-5s' } : { source: owner ? 'explicit-owner-field' : 'unavailable', meaning: owner ? 'recorded-assignee' : 'unknown' },
+      sourceRefs: [{ kind: 'work-state', id: event?.id ?? item.latestEntryId }, ...(call && !call.shared ? [{ kind: 'tool-use', id: call.id }] : [])],
       url: `/api/work-view/evidence/work-state/${event?.id ?? item.latestEntryId}`,
     };
     group.work.push(entry);
-    addActivity(group, { id: `work-state:${event?.id ?? item.latestEntryId}`, requestKey, kind: 'work-state', title: entry.title, detail: outcome?.text ?? progress?.text ?? next?.text ?? null, project: entry.project, at: entry.lastUpdateAt, atEpoch: entry.lastUpdateEpoch, sourceRef: entry.sourceRefs[0], url: entry.url });
+    // `conversationKey`: the conversation whose captured call wrote this update itself (request-projection.mjs
+    // conversationKey), so My Work's Conversation door can name the session linked to the latest work update. Null when
+    // no call links it, and when only an older write links one: the group is credited to that older write's session
+    // (`latest-linked-update-author` above), but this row is the newest write, which that session may not have made.
+    const writtenIn = session && event && linkedEvent?.id === event.id ? conversationKey(session) : null;
+    addActivity(group, { id: `work-state:${event?.id ?? item.latestEntryId}`, requestKey, conversationKey: writtenIn, kind: 'work-state', title: entry.title, detail: outcome?.text ?? progress?.text ?? next?.text ?? null, project: entry.project, at: entry.lastUpdateAt, atEpoch: entry.lastUpdateEpoch, sourceRef: entry.sourceRefs[0], url: entry.url });
   }
 
   const observationBuckets = new Map();
@@ -364,7 +398,10 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
   for (const observation of observations) {
     const session = sessionsByMemory.get(observation.memory_session_id);
     const group = getGroup({ session, agentId: observation.agent_id, agentType: observation.agent_type, project: observation.project });
-    const observationActivity = { id: `observation:${observation.id}`, kind: 'observation', title: compactText(observation.title, 160) ?? 'Recorded observation', detail: compactText(observation.subtitle), project: observation.project, at: stamp(observation.created_at_epoch), atEpoch: observation.created_at_epoch, sourceRef: { kind: 'observation', id: observation.id }, url: `/api/work-view/evidence/observation/${observation.id}` };
+    // Validated image refs only (readAgentRecords); an image-free observation gains no key.
+    const media = observation.media;
+    // `conversationKey`: the conversation its session recorded it in, as on a work-state update above.
+    const observationActivity = { id: `observation:${observation.id}`, conversationKey: conversationKey(session), kind: 'observation', title: compactText(observation.title, 160) ?? 'Recorded observation', detail: compactText(observation.subtitle), project: observation.project, at: stamp(observation.created_at_epoch), atEpoch: observation.created_at_epoch, sourceRef: { kind: 'observation', id: observation.id }, url: `/api/work-view/evidence/observation/${observation.id}`, ...(media ? { media } : {}) };
     if (!group.isSubagent) {
       const requestKey = confirmedRequestKey(session, observation.prompt_number);
       observationBucket(group, observation, session, requestFor(session, observation.prompt_number), requestKey, mainKey(group, observation), { withSummary: true });
@@ -397,13 +434,36 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
   // conversation ended.) Any captured
   // tool call or observation after that evidence means the agent resumed.
   function subagentFinish(group) {
-    const lastToolEpoch = lastToolEpochs.get(JSON.stringify([group.contentSessionId, group.agentId])) ?? 0;
+    const lastToolEpoch = lastToolEpochs.get(lifecycleKey(group.platformSource, group.contentSessionId, group.agentId)) ?? 0;
     const lastActive = Math.max(group.lastActivityEpoch, lastToolEpoch);
     const evidence = [];
     const stop = agentStopFor(stops, group.platformSource, group.contentSessionId, group.agentId);
     if (stop) evidence.push({ evidence: stop.source, atEpoch: stop.stoppedAtEpoch, sourceRef: { kind: 'work-state', id: stop.entryId } });
-    if (group.launch?.returnedAtEpoch) evidence.push({ evidence: 'agent-call-returned', atEpoch: group.launch.returnedAtEpoch, sourceRef: { kind: 'tool-use', id: group.launch.toolUseId } });
+    if (group.launch?.returnedAtEpoch) evidence.push({ evidence: 'agent-call-returned', atEpoch: group.launch.returnedAtEpoch, sourceRef: group.launch.shared ? null : { kind: 'tool-use', id: group.launch.toolUseId } });
     return evidence.filter((entry) => entry.atEpoch >= lastActive).sort((a, b) => b.atEpoch - a.atEpoch)[0] ?? null;
+  }
+
+  // A session whose only loaded evidence is its asks — its observations aged
+  // out of the window above and it recorded no work — still backs its request
+  // card (buildHumanRequests builds one from its prompts), so it needs its
+  // agent group: without one the card's agentIds can only stay empty, and the
+  // card falls back to "Agent not recorded" once the session ends. The group
+  // is the session's own main group, the one its observations would have made.
+  const promptsBySessionId = new Map();
+  for (const prompt of prompts) {
+    if (!promptsBySessionId.has(prompt.session_db_id)) promptsBySessionId.set(prompt.session_db_id, []);
+    promptsBySessionId.get(prompt.session_db_id).push(prompt);
+  }
+  const groupedSessionIds = new Set([...groups.values()].filter((group) => !group.isSubagent).map((group) => group.sessionId));
+  for (const session of sessions) {
+    if (session.id == null || groupedSessionIds.has(session.id)) continue;
+    // The grouping ledger ruled this conversation out as a human goal, so
+    // buildHumanRequests builds no card from its asks and no group is needed.
+    if (ledger?.groups?.ignored?.[conversationKey(session)]) continue;
+    const own = promptsBySessionId.get(session.id) ?? [];
+    if (!originalFor(session, own)) continue;
+    const group = getGroup({ session, agentId: null, agentType: null, project: session.project });
+    group.lastActivityEpoch = Math.max(group.lastActivityEpoch, session.started_at_epoch ?? 0, ...own.map((prompt) => prompt.created_at_epoch ?? 0));
   }
 
   const agents = [...groups.values()].map((group) => {
@@ -424,14 +484,14 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     };
   }).sort((a, b) => String(b.presence.lastActivityAt ?? '').localeCompare(String(a.presence.lastActivityAt ?? '')));
   const recentActivity = activity.sort((a, b) => b.atEpoch - a.atEpoch).slice(0, activityLimit);
-  const requestProjection = buildHumanRequests({ agents, recentActivity }, records, { titleCache, ledger });
-  const { focusAreas, focusAreaIdByAnchor } = buildFocusAreas(state);
+  const requestProjection = buildHumanRequests({ agents, recentActivity }, records, { titleCache, ledger, onProductFile, localFiles, getProjectRoot });
+  const { focusAreas, focusAreaIdByAnchor, subFocusIdByAnchor } = buildFocusAreas(state);
   return {
     version: 1, generatedAt: stamp(now), currentProject: state.currentProject, currentProjectScope: state.currentProjectScope,
     agents, recentActivity, goals: buildOwnerGoals(state), goalHistory: buildOwnerGoalHistory(state),
     ...buildRules(state, ledger),
     ...requestProjection,
-    focusAreas, humanRequests: placeRequests(requestProjection.humanRequests, focusAreaIdByAnchor, ledger),
+    focusAreas, humanRequests: placeRequests(requestProjection.humanRequests, focusAreaIdByAnchor, ledger, subFocusIdByAnchor),
     coverage: { workRows: candidates.length, workLimit, linkedWork, ownerWork, unattributedWork, observations: observations.length, observationLimit: 300, summaries: summaries.length, livePresenceAvailable: false, summaryMethod: 'bounded-recorded-text', fullHistoryUrl: '/viewer' },
   };
 }
@@ -507,6 +567,7 @@ export function buildOwnerGoalHistory(state) {
 
 export function readEvidence(database, kind, id) {
   if (!Number.isSafeInteger(id) || id < 1) return null;
+  if (database.readEvidence) return database.readEvidence(kind, id);
   const queries = {
     'work-state': 'SELECT id, project, list_name, fields, created_at_epoch FROM work_state_entries WHERE id = ?',
     observation: 'SELECT id, project, title, subtitle, narrative, created_at_epoch FROM observations WHERE id = ?',

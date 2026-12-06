@@ -2,7 +2,7 @@
  * Forward mode (Phase 12 step 5): `sync.cmem.ai` keeps answering every
  * shipped client, but each /v1/sync/* request is proxied verbatim to the
  * Supabase `cmem-sync` Edge Function. No Postgres, no auth here — the
- * upstream authenticates. Same idea as workers/sync-hub FORWARD_ORIGIN.
+ * upstream authenticates. Same idea as services/sync-hub FORWARD_ORIGIN.
  *
  * - /health stays local (Fly check).
  * - /v1/sync/ws answers 410: the legacy socket is retired. Old clients treat
@@ -12,6 +12,7 @@
  */
 import { errorResponse, json } from "./auth";
 import { formatHostForUrl, type SyncApiEnv } from "./env";
+import { MAX_PUSH_BODY_BYTES } from "./limits";
 
 const UPSTREAM_RETRY_AFTER_SECONDS = "5";
 
@@ -20,6 +21,7 @@ const FORWARDED_REQUEST_HEADERS = [
 	"X-User-Id",
 	"X-Device-Id",
 	"X-Device-Name",
+	"X-Sync-Capabilities",
 	"Content-Type",
 	"Content-Encoding",
 	"Accept",
@@ -79,18 +81,58 @@ function upstreamUnavailable(error: unknown): Response {
  * them. Compressing here fixes every shipped client without a plugin release.
  * A body the client already encoded passes through untouched.
  */
-function upstreamRequestBody(request: Request, url: URL, headers: Headers): ReadableStream<Uint8Array> | undefined {
+interface BodyCapGuard {
+	overflowed: boolean;
+}
+
+/**
+ * Count the bytes forwarded upstream and abort once they pass the cap, so the
+ * forward proxy cannot stream a push body the direct hub would refuse at 8 MB.
+ */
+export function capForwardRequestBody(
+	stream: ReadableStream<Uint8Array>,
+	maxBytes: number,
+	guard: BodyCapGuard,
+): ReadableStream<Uint8Array> {
+	let total = 0;
+	return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+		transform(chunk, controller) {
+			total += chunk.byteLength;
+			if (total > maxBytes) {
+				guard.overflowed = true;
+				controller.error(new Error(`request body exceeds ${maxBytes} bytes`));
+				return;
+			}
+			controller.enqueue(chunk);
+		},
+	}));
+}
+
+function upstreamRequestBody(
+	request: Request,
+	url: URL,
+	headers: Headers,
+	guard: BodyCapGuard,
+): ReadableStream<Uint8Array> | undefined {
 	if (request.method === "GET" || request.method === "HEAD" || request.body === null) return undefined;
-	if (request.method !== "POST" || url.pathname !== PUSH_OPS_PATH || headers.has("Content-Encoding")) {
+	if (request.method !== "POST" || url.pathname !== PUSH_OPS_PATH) {
 		return request.body;
 	}
+	const capped = capForwardRequestBody(request.body, MAX_PUSH_BODY_BYTES, guard);
+	if (headers.has("Content-Encoding")) return capped;
 	headers.set("Content-Encoding", "gzip");
-	return request.body.pipeThrough(new CompressionStream("gzip"));
+	return capped.pipeThrough(new CompressionStream("gzip"));
 }
 
 async function forwardToUpstream(request: Request, url: URL, forwardOrigin: string): Promise<Response> {
 	const headers = forwardedRequestHeaders(request);
-	const body = upstreamRequestBody(request, url, headers);
+	const isPush = request.method === "POST" && url.pathname === PUSH_OPS_PATH;
+	const declaredLength = request.headers.get("content-length");
+	if (isPush && declaredLength !== null && Number(declaredLength) > MAX_PUSH_BODY_BYTES) {
+		return errorResponse(413, `request body exceeds ${MAX_PUSH_BODY_BYTES} bytes — split the batch`);
+	}
+	const guard: BodyCapGuard = { overflowed: false };
+	const body = upstreamRequestBody(request, url, headers, guard);
 	let upstream: Response;
 	try {
 		upstream = await fetch(buildForwardUrl(url, forwardOrigin), {
@@ -106,6 +148,9 @@ async function forwardToUpstream(request: Request, url: URL, forwardOrigin: stri
 			signal: request.signal,
 		});
 	} catch (error) {
+		if (guard.overflowed) {
+			return errorResponse(413, `request body exceeds ${MAX_PUSH_BODY_BYTES} bytes — split the batch`);
+		}
 		if (request.signal.aborted) return new Response(null, { status: 499 });
 		return upstreamUnavailable(error);
 	}

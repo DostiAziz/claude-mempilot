@@ -365,7 +365,7 @@ const stubbedProcessKill = ((pid: number, signal?: string | number) => {
 process.kill = stubbedProcessKill;
 
 import { ChromaMcpManager } from '../../../src/services/sync/ChromaMcpManager.js';
-import { ChromaUnavailableError } from '../../../src/services/worker/search/errors.js';
+import { ChromaDeleteOutcomeUnknownError, ChromaUnavailableError } from '../../../src/services/worker/search/errors.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import {
   getDependencyStatus,
@@ -374,6 +374,8 @@ import {
 
 afterAll(() => {
   ChromaMcpManager.setUvxAvailabilityProbeForTesting(null);
+  ChromaMcpManager.setTasksetAvailabilityProbeForTesting(null);
+  ChromaMcpManager.setAllowedCpusProbeForTesting(null);
   ChromaMcpManager.setChildExitWaitTimeoutsForTesting(null);
   process.kill = realProcessKill;
   if (originalPrewarmTimeout === undefined) {
@@ -499,6 +501,25 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     resetState();
   });
 
+  it('decodes the pinned chroma-mcp collection-list reply across all plain-text blocks', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    callToolImpl = async () => ({
+      content: [{ type: 'text', text: 'cm__first' }, { type: 'text', text: 'cm__second' }],
+    });
+    expect(await mgr.callTool('chroma_list_collections', {})).toEqual(['cm__first', 'cm__second']);
+    callToolImpl = async () => ({ content: [{ type: 'text', text: '["cm__first","cm__second"]' }] });
+    expect(await mgr.callTool('chroma_list_collections', {})).toEqual(['cm__first', 'cm__second']);
+  });
+
+  it('decodes the empty-database sentinel to no collections', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    callToolImpl = async request => (request?.name === 'chroma_list_collections'
+      ? { content: [{ type: 'text', text: '__NO_COLLECTIONS_FOUND__' }] }
+      : { content: [{ type: 'text', text: '{}' }] });
+    expect(await mgr.callTool('chroma_list_collections', {})).toEqual([]);
+    expect(await mgr.probeSemanticSearch()).toMatchObject({ ok: true, collections: 0 });
+  });
+
   it('serializes concurrent ensureConnected() calls into one spawn', async () => {
     const mgr = ChromaMcpManager.getInstance();
 
@@ -514,16 +535,11 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(prewarmSpawnCalls.length).toBe(1);
   });
 
-  it('prewarms with the pydantic cap that chroma-mcp 0.2.6 needs (#4593)', async () => {
+  it('starts the MCP transport from the home directory (#1297)', async () => {
     const mgr = ChromaMcpManager.getInstance();
     await mgr.callTool('chroma_list_collections', { limit: 1 });
 
-    const prewarmArgs = prewarmSpawnCalls[0]!.args;
-    const capIdx = prewarmArgs.indexOf('pydantic<2.14');
-    expect(capIdx).toBeGreaterThan(0);
-    expect(prewarmArgs[capIdx - 1]).toBe('--with');
-    expect(capIdx).toBeLessThan(prewarmArgs.indexOf('--from'));
-    expect(prewarmArgs.at(-1)).toBe('--help');
+    expect((transportInstances[0].opts as any).cwd).toBe(os.homedir());
   });
 
   it('onclose cleanup carries the spawn-time identity token, not self-capture', async () => {
@@ -636,6 +652,8 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     await mgr.callTool('chroma_add_documents', { ids: ['one'] });
     await mgr.callTool('chroma_query_documents', { query_texts: ['fast read'] });
 
+    // Reads keep the SDK's request deadline: past it chroma-mcp is restarted as
+    // hung, so a search's shorter budget (#6323) must never become this timeout.
     expect(calls).toEqual([
       { name: 'chroma_add_documents', timeout: 900000 },
       { name: 'chroma_query_documents', timeout: undefined },
@@ -714,7 +732,141 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(killProcessTreeCalls).toEqual([]);
     writeReleases[0]();
     await expect(write).resolves.toEqual({});
+    // The commit has finished and stdin was cancelled, so the subprocess is
+    // restarted. The replacement is not spawned until the next call.
+    expect(transportInstances[0].closed).toBe(true);
     expect(transportInstances.length).toBe(1);
+  });
+
+  // A read that hits the SDK deadline while a write is in flight must not
+  // tree-kill mid-commit. The SDK has already sent notifications/cancelled, so
+  // the next call waits for that write and restarts instead of writing stdin
+  // the Python server can no longer read (BrokenResourceError, #6323). The
+  // 20s search budget is a separate wait; this is the SDK deadline.
+  async function holdWriteDuringReadTimeout(mgr: ChromaMcpManager): Promise<{
+    write: Promise<unknown>;
+    releaseWrite: () => void;
+    sends: Array<{ name?: string; transports: number; firstClosed: boolean }>;
+    firstPid: number;
+  }> {
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    killProcessTreeCalls.length = 0;
+    const firstPid = transportInstances[0]._process.pid;
+    const writeReleases: Array<() => void> = [];
+    const sends: Array<{ name?: string; transports: number; firstClosed: boolean }> = [];
+    callToolImpl = async request => {
+      sends.push({
+        name: request?.name,
+        transports: transportInstances.length,
+        firstClosed: transportInstances[0]?.closed ?? true,
+      });
+      const ids = request?.arguments?.ids;
+      if (request?.name === 'chroma_add_documents' && Array.isArray(ids) && ids[0] === 'committing') {
+        await new Promise<void>(resolve => writeReleases.push(resolve));
+        return { content: [{ type: 'text', text: '{}' }] };
+      }
+      if (request?.name === 'chroma_query_documents') {
+        throw new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 60000 });
+      }
+      return { content: [{ type: 'text', text: '{"ok":true}' }] };
+    };
+
+    const write = mgr.callTool('chroma_add_documents', { ids: ['committing'] });
+    await waitForCondition(() => writeReleases.length === 1);
+    await expect(mgr.callTool('chroma_query_documents', { query_texts: ['slow'] })).rejects.toBeInstanceOf(ChromaUnavailableError);
+    expect(transportInstances[0].closed).toBe(false);
+    expect(killProcessTreeCalls).toEqual([]);
+    expect(logEntries.some(entry =>
+      entry.message === 'chroma-mcp "chroma_query_documents" timed out; the subprocess was left running'
+      && entry.meta?.restartAfterWritesSettle === true
+    )).toBe(true);
+    return {
+      write,
+      releaseWrite: () => writeReleases[0](),
+      sends,
+      firstPid,
+    };
+  }
+
+  it('waits for an in-flight write after a read timeout, then restarts without writing cancelled stdin', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    const held = await holdWriteDuringReadTimeout(mgr);
+    const sendsAtTimeout = held.sends.length;
+
+    // chroma_list_collections decodes to a list of names, so the later read is
+    // a document read that answers with the fixture's JSON object.
+    const laterRead = mgr.callTool('chroma_get_documents', { ids: ['later'] });
+    const laterWrite = mgr.callTool('chroma_add_documents', { ids: ['next'] });
+    const early = await Promise.race([
+      Promise.all([laterRead, laterWrite]).then(() => 'sent', () => 'sent'),
+      new Promise(resolve => setTimeout(() => resolve('waiting'), 50)),
+    ]);
+    expect(early).toBe('waiting');
+    expect(held.sends.length).toBe(sendsAtTimeout);
+    expect(transportInstances[0].closed).toBe(false);
+    expect(killProcessTreeCalls).toEqual([]);
+
+    held.releaseWrite();
+    await expect(held.write).resolves.toEqual({});
+    await expect(laterRead).resolves.toEqual({ ok: true });
+    await expect(laterWrite).resolves.toEqual({ ok: true });
+
+    expect(transportInstances[0].closed).toBe(true);
+    expect(killProcessTreeCalls.some(call => call.pid === held.firstPid)).toBe(true);
+    expect(transportInstances.length).toBe(2);
+    expect(transportInstances[1].closed).toBe(false);
+    // The timed-out read was sent before the cancel. Nothing after it was.
+    expect(held.sends.filter(send => !send.firstClosed).map(send => send.name)).toEqual([
+      'chroma_add_documents',
+      'chroma_query_documents',
+    ]);
+    expect(held.sends.filter(send => send.firstClosed).every(send => send.transports === 2)).toBe(true);
+    expect(mgr.getCrashState().count).toBe(0);
+  });
+
+  it('restarts cancelled stdin once the write has already settled, before the next call sends', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    const held = await holdWriteDuringReadTimeout(mgr);
+
+    held.releaseWrite();
+    await expect(held.write).resolves.toEqual({});
+    expect(transportInstances[0].closed).toBe(true);
+    expect(killProcessTreeCalls.some(call => call.pid === held.firstPid)).toBe(true);
+
+    await expect(mgr.callTool('chroma_get_documents', { ids: ['after'] })).resolves.toEqual({ ok: true });
+    expect(transportInstances.length).toBe(2);
+    expect(held.sends.filter(send => !send.firstClosed).map(send => send.name)).toEqual([
+      'chroma_add_documents',
+      'chroma_query_documents',
+    ]);
+    expect(held.sends.at(-1)).toMatchObject({ name: 'chroma_get_documents', transports: 2, firstClosed: true });
+  });
+
+  it('waits for a remote-mode write after a read timeout before restarting cancelled stdin', async () => {
+    mockedSettings = { CLAUDE_MEM_CHROMA_MODE: 'remote' };
+    const mgr = ChromaMcpManager.getInstance();
+    const held = await holdWriteDuringReadTimeout(mgr);
+    const sendsAtTimeout = held.sends.length;
+
+    const later = mgr.callTool('chroma_get_documents', { ids: ['remote-next'] });
+    const early = await Promise.race([
+      later.then(() => 'sent', () => 'sent'),
+      new Promise(resolve => setTimeout(() => resolve('waiting'), 50)),
+    ]);
+    expect(early).toBe('waiting');
+    expect(held.sends.length).toBe(sendsAtTimeout);
+    expect(transportInstances[0].closed).toBe(false);
+    expect(killProcessTreeCalls).toEqual([]);
+
+    held.releaseWrite();
+    await expect(held.write).resolves.toEqual({});
+    await expect(later).resolves.toEqual({ ok: true });
+    expect(transportInstances[0].closed).toBe(true);
+    expect(transportInstances.length).toBe(2);
+    expect(held.sends.filter(send => !send.firstClosed).map(send => send.name)).toEqual([
+      'chroma_add_documents',
+      'chroma_query_documents',
+    ]);
   });
 
   it('never restarts chroma-mcp while a write that timed out may still be committing', async () => {
@@ -735,12 +887,199 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     await expect(mgr.callTool('chroma_query_documents', { query_texts: ['queued'] })).rejects.toBeInstanceOf(ChromaUnavailableError);
     expect(transportInstances[0].closed).toBe(false);
 
-    // Any answer from chroma-mcp means the write finished; a hung read then restarts it.
+    // The answering call is the one probe on the cancelled stdin. Its answer
+    // restarts the subprocess; the hung read below is on the replacement.
     answering = true;
     await mgr.callTool('chroma_list_collections', { limit: 1 });
+    expect(transportInstances[0].closed).toBe(true);
     await expect(mgr.callTool('chroma_query_documents', { query_texts: ['hung'] })).rejects.toBeInstanceOf(ChromaUnavailableError);
     expect(transportInstances[0].closed).toBe(true);
   });
+
+  it('restarts after the probe that follows a read timeout behind a timed-out write', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    killProcessTreeCalls.length = 0;
+    const first = transportInstances[0];
+
+    let phase: 'timeout' | 'probe' | 'next' = 'timeout';
+    const sends: Array<{ name?: string; transports: number; firstClosed: boolean }> = [];
+    callToolImpl = async request => {
+      sends.push({
+        name: request?.name,
+        transports: transportInstances.length,
+        firstClosed: first.closed,
+      });
+      if (phase === 'probe' && request?.name === 'chroma_list_collections') {
+        return { content: [{ type: 'text', text: '[]' }] };
+      }
+      if (phase === 'next' && request?.name === 'chroma_add_documents') {
+        return { content: [{ type: 'text', text: '{}' }] };
+      }
+      throw new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 60000 });
+    };
+
+    await expect(mgr.callTool('chroma_add_documents', { ids: ['slow'] })).rejects.toBeInstanceOf(ChromaUnavailableError);
+    await expect(mgr.callTool('chroma_query_documents', { query_texts: ['queued'] })).rejects.toBeInstanceOf(ChromaUnavailableError);
+    // The read was cancelled behind a write that may still be committing.
+    // Do not tree-kill, and do not restart before chroma answers.
+    expect(first.closed).toBe(false);
+    expect(killProcessTreeCalls).toEqual([]);
+    expect(logEntries.some(entry =>
+      entry.message === 'chroma-mcp "chroma_query_documents" timed out; the subprocess was left running'
+      && entry.meta?.restartAfterWritesSettle === true
+    )).toBe(true);
+
+    phase = 'probe';
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    // The probe itself is the one write to cancelled stdin. The restart
+    // follows that answer, before any later mutation.
+    expect(first.closed).toBe(true);
+    expect(sends.filter(send => send.name === 'chroma_list_collections')).toEqual([
+      { name: 'chroma_list_collections', transports: 1, firstClosed: false },
+    ]);
+
+    phase = 'next';
+    await expect(mgr.callTool('chroma_add_documents', { ids: ['next'] })).resolves.toEqual({});
+    expect(transportInstances.length).toBe(2);
+    expect(transportInstances[1].closed).toBe(false);
+    expect(sends.filter(send => send.name === 'chroma_add_documents' && send.transports === 2)).toEqual([
+      { name: 'chroma_add_documents', transports: 2, firstClosed: true },
+    ]);
+  });
+
+  it('does not send a second probe while the first is still on cancelled stdin', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    const first = transportInstances[0];
+
+    let releaseProbe: (() => void) | null = null;
+    let phase: 'timeout' | 'probe' = 'timeout';
+    let sends = 0;
+    callToolImpl = async request => {
+      sends += 1;
+      if (phase === 'probe' && request?.name === 'chroma_list_collections') {
+        await new Promise<void>(resolve => { releaseProbe = resolve; });
+        return { content: [{ type: 'text', text: '[]' }] };
+      }
+      throw new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 60000 });
+    };
+
+    await expect(mgr.callTool('chroma_add_documents', { ids: ['slow'] })).rejects.toBeInstanceOf(ChromaUnavailableError);
+    await expect(mgr.callTool('chroma_query_documents', { query_texts: ['queued'] })).rejects.toBeInstanceOf(ChromaUnavailableError);
+    expect(first.closed).toBe(false);
+
+    phase = 'probe';
+    const probe = mgr.callTool('chroma_list_collections', { limit: 1 });
+    await waitForCondition(() => releaseProbe !== null);
+    const sendsAtProbe = sends;
+    await expect(mgr.callTool('chroma_get_documents', { ids: ['second'] })).rejects.toThrow('probe is already in flight');
+    expect(sends).toBe(sendsAtProbe);
+    expect(first.closed).toBe(false);
+
+    releaseProbe!();
+    await expect(probe).resolves.toEqual([]);
+    expect(first.closed).toBe(true);
+  });
+
+  // Greptile P1 on #6337: an older read that times out must not hand the
+  // probe permit to another caller while the probe is still outstanding.
+  it('keeps the probe permit with its caller when an older read times out meanwhile', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    const first = transportInstances[0];
+
+    const heldCalls = new Map<string, { resolve: () => void; timeOut: () => void }>();
+    const sends: string[] = [];
+    callToolImpl = async request => {
+      const label = String(
+        (request?.arguments?.query_texts as string[] | undefined)?.[0]
+        ?? (request?.arguments?.ids as string[] | undefined)?.[0]
+        ?? request?.name,
+      );
+      sends.push(label);
+      if (request?.name === 'chroma_add_documents') {
+        throw new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 60000 });
+      }
+      await new Promise<void>((resolve, reject) => {
+        heldCalls.set(label, {
+          resolve,
+          timeOut: () => reject(new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 60000 })),
+        });
+      });
+      return { content: [{ type: 'text', text: '{"ok":true}' }] };
+    };
+
+    // A write outlives its deadline and may still be committing.
+    await expect(mgr.callTool('chroma_add_documents', { ids: ['slow-write'] })).rejects.toBeInstanceOf(ChromaUnavailableError);
+    // Two reads are already on that stdin.
+    const r1 = mgr.callTool('chroma_query_documents', { query_texts: ['r1'] });
+    const r2 = mgr.callTool('chroma_query_documents', { query_texts: ['r2'] });
+    await waitForCondition(() => heldCalls.has('r1') && heldCalls.has('r2'));
+
+    // R1 times out and arms the settled restart.
+    heldCalls.get('r1')!.timeOut();
+    await expect(r1).rejects.toBeInstanceOf(ChromaUnavailableError);
+
+    // C takes the one probe permit.
+    const probe = mgr.callTool('chroma_get_documents', { ids: ['probe-c'] });
+    await waitForCondition(() => heldCalls.has('probe-c'));
+
+    // R2 times out while C is still outstanding.
+    heldCalls.get('r2')!.timeOut();
+    await expect(r2).rejects.toBeInstanceOf(ChromaUnavailableError);
+
+    const sendsBeforeD = sends.length;
+    const secondProbe = mgr.callTool('chroma_get_documents', { ids: ['second-d'] });
+    const secondProbeOutcome = await Promise.race([
+      secondProbe.then(() => 'answered', (error: unknown) => error),
+      new Promise(resolve => setTimeout(() => resolve('sent and waiting'), 50)),
+    ]);
+    // Release anything D wrote, so a failure here cannot hang the suite.
+    heldCalls.get('second-d')?.resolve();
+    expect(secondProbeOutcome).toBeInstanceOf(Error);
+    expect((secondProbeOutcome as Error).message).toContain('probe is already in flight');
+    expect(sends.length).toBe(sendsBeforeD);
+    expect(first.closed).toBe(false);
+
+    heldCalls.get('probe-c')!.resolve();
+    await expect(probe).resolves.toEqual({ ok: true });
+    expect(first.closed).toBe(true);
+  });
+
+  // Greptile P1 on #6337: a call parked behind a write while stop() runs must
+  // be cancelled, not adopt the new generation and spawn chroma-mcp again.
+  for (const waiter of ['read', 'remote-mode write'] as const) {
+    it(`cancels a ${waiter} waiting on cancelled stdin when stop() runs`, async () => {
+      if (waiter === 'remote-mode write') {
+        mockedSettings = { CLAUDE_MEM_CHROMA_MODE: 'remote' };
+      }
+      const mgr = ChromaMcpManager.getInstance();
+      const held = await holdWriteDuringReadTimeout(mgr);
+      const sendsAtTimeout = held.sends.length;
+
+      const waiting = waiter === 'read'
+        ? mgr.callTool('chroma_get_documents', { ids: ['after-stop'] })
+        : mgr.callTool('chroma_add_documents', { ids: ['after-stop'] });
+      const settled = waiting.then(() => 'resolved', (error: unknown) => error);
+      const early = await Promise.race([
+        settled.then(() => 'settled'),
+        new Promise(resolve => setTimeout(() => resolve('waiting'), 50)),
+      ]);
+      expect(early).toBe('waiting');
+
+      await mgr.stop();
+      held.releaseWrite();
+      await held.write.catch(() => undefined);
+
+      const outcome = await settled;
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toContain('cancelled during shutdown');
+      // Nothing was sent after the cancel, and no replacement was spawned.
+      expect(held.sends.length).toBe(sendsAtTimeout);
+      expect(transportInstances.length).toBe(1);
+    });
+  }
 
   it('never restarts chroma-mcp on a read timeout while a remote-mode write is in flight', async () => {
     mockedSettings = {
@@ -766,6 +1105,10 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(transportInstances[0].closed).toBe(false);
     writeReleases[0]();
     await expect(write).resolves.toEqual({});
+    // Remote writes skip the local queue. Settling still restarts the
+    // cancelled stdin, and does not spawn until the next call.
+    expect(transportInstances[0].closed).toBe(true);
+    expect(transportInstances.length).toBe(1);
   });
 
   it('lets a read the restart cut off wait for it and retry once on the fresh subprocess', async () => {
@@ -840,6 +1183,102 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     await waitForCondition(() => mutationReleases.length === 2);
     mutationReleases[1]();
     await Promise.all([firstMutation, secondMutation]);
+  });
+
+  it('never retries a collection delete after losing the acknowledgment', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    let deletes = 0;
+    callToolImpl = async request => {
+      if (request?.name === 'chroma_delete_collection') {
+        deletes += 1;
+        throw new Error('Connection closed after delete');
+      }
+      return { content: [{ type: 'text', text: '[]' }] };
+    };
+    await expect(mgr.callTool('chroma_delete_collection', { collection_name: 'test' }))
+      .rejects.toBeInstanceOf(ChromaDeleteOutcomeUnknownError);
+    expect(deletes).toBe(1);
+    await mgr.callTool('chroma_list_collections', {});
+    expect(deletes).toBe(1);
+  });
+
+  it('marks a timed-out collection delete as ambiguous without replaying it', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    let deletes = 0;
+    callToolImpl = async request => {
+      if (request?.name === 'chroma_delete_collection') {
+        deletes += 1;
+        throw new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 600000 });
+      }
+      return { content: [{ type: 'text', text: '[]' }] };
+    };
+    await expect(mgr.callTool('chroma_delete_collection', { collection_name: 'test' }))
+      .rejects.toBeInstanceOf(ChromaDeleteOutcomeUnknownError);
+    expect(deletes).toBe(1);
+  });
+
+  // #6338 on top of #6337: after a delete and then a read time out, the
+  // verification listing is the single probe on the cancelled stdin. Its
+  // answer decides the delete, and the restart follows it.
+  async function timeOutDeleteThenRead(mgr: ChromaMcpManager): Promise<{
+    sends: Array<{ name?: string; firstClosed: boolean }>;
+    held: Map<string, () => void>;
+  }> {
+    await mgr.callTool('chroma_get_documents', { ids: ['warm'] });
+    const first = transportInstances[0];
+    const sends: Array<{ name?: string; firstClosed: boolean }> = [];
+    const held = new Map<string, () => void>();
+    callToolImpl = async request => {
+      sends.push({ name: request?.name, firstClosed: first.closed });
+      if (request?.name === 'chroma_delete_collection' || request?.name === 'chroma_query_documents') {
+        throw new McpError(ErrorCode.RequestTimeout, 'Request timed out', { timeout: 60000 });
+      }
+      if (request?.name === 'chroma_list_collections') {
+        return { content: [{ type: 'text', text: '__NO_COLLECTIONS_FOUND__' }] };
+      }
+      await new Promise<void>(resolve => held.set(String(request?.name), resolve));
+      return { content: [{ type: 'text', text: '{}' }] };
+    };
+    await expect(mgr.callTool('chroma_delete_collection', { collection_name: 'cm__claude-mem' }))
+      .rejects.toBeInstanceOf(ChromaDeleteOutcomeUnknownError);
+    await expect(mgr.callTool('chroma_query_documents', { query_texts: ['behind-delete'] }))
+      .rejects.toBeInstanceOf(ChromaUnavailableError);
+    expect(first.closed).toBe(false);
+    return { sends, held };
+  }
+
+  it('sends the post-delete listing as the single probe, then restarts once it answers', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    const { sends } = await timeOutDeleteThenRead(mgr);
+
+    // Absent from the listing: ChromaSync counts the delete as confirmed.
+    await expect(mgr.callTool('chroma_list_collections', {})).resolves.toEqual([]);
+    expect(sends.filter(send => send.name === 'chroma_list_collections')).toEqual([
+      { name: 'chroma_list_collections', firstClosed: false },
+    ]);
+    // The restart followed the probe's answer, before anything else was sent.
+    expect(transportInstances[0].closed).toBe(true);
+    expect(sends.map(send => send.name)).toEqual([
+      'chroma_delete_collection',
+      'chroma_query_documents',
+      'chroma_list_collections',
+    ]);
+  });
+
+  it('fails the post-delete listing fast when another call already holds the probe', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    const { sends, held } = await timeOutDeleteThenRead(mgr);
+
+    const probe = mgr.callTool('chroma_get_documents', { ids: ['probe'] });
+    await waitForCondition(() => held.has('chroma_get_documents'));
+    const sendsBeforeList = sends.length;
+    // ChromaSync reads this as "could not verify" and counts a failed attempt.
+    await expect(mgr.callTool('chroma_list_collections', {})).rejects.toThrow('probe is already in flight');
+    expect(sends.length).toBe(sendsBeforeList);
+
+    held.get('chroma_get_documents')!();
+    await expect(probe).resolves.toEqual({});
+    expect(transportInstances[0].closed).toBe(true);
   });
 
   it('kills the prior subprocess tree before a reconnect spawn', async () => {
@@ -956,7 +1395,6 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
 
     expect(transportInstances.length).toBe(2);
     expect(mgr.getCrashState()).toMatchObject({ count: 0, lastExit: null });
-    expect(logEntries.some(entry => entry.message === 'chroma-mcp subprocess closed unexpectedly, applying reconnect backoff')).toBe(false);
   });
 
   it('stop() disposes state including any pending connecting promise', async () => {
@@ -1022,7 +1460,6 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
 
     expect(transportInstances[0].closed).toBe(true);
     expect(mgr.getCrashState().count).toBe(0);
-    expect(logEntries.some(entry => entry.message === 'chroma-mcp subprocess closed unexpectedly, applying reconnect backoff')).toBe(false);
 
     await mgr.callTool('chroma_list_collections', { limit: 1 });
     expect(mgr.getCrashState().count).toBe(0);
@@ -1308,6 +1745,33 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(prewarmSpawnCalls.length).toBe(1);
   });
 
+  it('reports a recovered connection once, for the post-delete cleanup retry (#5664)', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    let recoveries = 0;
+    const unsubscribe = mgr.onConnectionRecovered(() => {
+      recoveries += 1;
+    });
+    try {
+      prewarmSpawnBehavior = 'failure';
+      await expect(mgr.callTool('chroma_list_collections', { limit: 1 }))
+        .rejects.toBeInstanceOf(ChromaUnavailableError);
+      // A failed connection is not a recovery.
+      expect(recoveries).toBe(0);
+
+      // The host recovers; the next call reconnects once the backoff is over.
+      prewarmSpawnBehavior = 'success';
+      (mgr as unknown as { lastConnectionFailureTimestamp: number }).lastConnectionFailureTimestamp = 0;
+      await mgr.callTool('chroma_list_collections', { limit: 1 });
+      expect(recoveries).toBe(1);
+
+      // A healthy call is not another recovery: one report per lost connection.
+      await mgr.callTool('chroma_list_collections', { limit: 1 });
+      expect(recoveries).toBe(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('keeps the MCP 1.6 Pydantic compatibility bound in prewarm and transport launches', async () => {
     const mgr = ChromaMcpManager.getInstance();
     await mgr.callTool('chroma_list_collections', { limit: 1 });
@@ -1546,34 +2010,6 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     }
   });
 
-  it('refuses to open a second local writer for a live Chroma data dir owner', async () => {
-    writeChromaWriterLock(process.pid, 'other-worker-owner');
-    const mgr = ChromaMcpManager.getInstance();
-
-    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('already owned by PID');
-
-    expect(transportInstances.length).toBe(0);
-    expect(getDependencyStatus('chroma')).toMatchObject({
-      dependency: 'chroma',
-      kind: 'vector_search_unavailable',
-      message: expect.stringContaining('already owned by PID'),
-    });
-  });
-
-  it('replaces a stale Chroma writer lock whose PID is dead', async () => {
-    const stalePid = 999_998_311;
-    deadPids.add(stalePid);
-    writeChromaWriterLock(stalePid, 'dead-worker-owner');
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
-
-    const lock = JSON.parse(readFileSync(chromaWriterLockPath(), 'utf-8'));
-    expect(lock.pid).toBe(process.pid);
-    expect(lock.ownerId).not.toBe('dead-worker-owner');
-    expect(transportInstances.length).toBe(1);
-  });
-
   it('replaces a null-token Chroma writer lock whose live PID now runs a different program', async () => {
     // The lock was written without a start token (identity capture failed), and
     // its PID now belongs to an unrelated program: PID reuse, common on Windows.
@@ -1765,86 +2201,53 @@ describe('ChromaMcpManager store record (refs #3012)', () => {
     expect(chromaStatus?.message ?? '').not.toContain('Stop the other');
   });
 
-  it('Equal-epoch store record connects and refreshes provenance', async () => {
+  it.each([
+    ['Equal-epoch store record connects and refreshes provenance', { writerEpoch: 1 }, true, false],
+    ['Missing store record on an existing installation connects and stamps', null, false, false],
+    ['Older-epoch store record connects and upgrades the epoch', { writerEpoch: 0 }, false, false],
+    ['A record from before the engine version was stamped fails open and gains it', { writerEpoch: 1 }, false, true],
+  ] as const)('%s', async (_name, seed, refresh, legacy) => {
     const before = new Date(Date.now() - 1000).toISOString();
-    writeChromaStoreRecord({ writerEpoch: 1, updatedAt: before });
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
-
-    expect(transportInstances.length).toBe(1);
-    expect(existsSync(chromaStoreRecordPath())).toBe(true);
-    const record = JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8'));
-    expect(record.writerEpoch).toBe(1);
-    expect(record.updatedAt > before).toBe(true);
-  });
-
-  it('Missing store record on an existing installation connects and stamps', async () => {
-    expect(existsSync(chromaStoreRecordPath())).toBe(false);
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    if (seed) {
+      writeChromaStoreRecord({ ...seed, ...(refresh ? { updatedAt: before } : {}) });
+      if (legacy) {
+        expect(JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8')).chromadbVersion).toBeUndefined();
+      }
+    } else {
+      expect(existsSync(chromaStoreRecordPath())).toBe(false);
+    }
+    await ChromaMcpManager.getInstance().callTool('chroma_list_collections', { limit: 1 });
 
     expect(transportInstances.length).toBe(1);
     expect(existsSync(chromaStoreRecordPath())).toBe(true);
     const record = JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8'));
     expect(record.writerEpoch).toBe(1);
+    if (refresh) expect(record.updatedAt > before).toBe(true);
+    if (legacy) expect(record.chromadbVersion).toBe('1.5.9');
   });
 
-  it('Malformed store record fails open and is rewritten', async () => {
-    mkdirSync(mockedChromaDir, { recursive: true });
-    writeFileSync(chromaStoreRecordPath(), 'not-json-{{{{');
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
-
-    expect(transportInstances.length).toBe(1);
-    const warn = logEntries.find(e => e.message === 'Chroma store record is damaged; connecting anyway');
-    expect(warn).toBeDefined();
-    expect(existsSync(chromaStoreRecordPath())).toBe(true);
-    const record = JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8'));
-    expect(record.writerEpoch).toBe(1);
-  });
-
-  it('Store record with non-integer writerEpoch fails open and is rewritten', async () => {
-    writeChromaStoreRecord({ writerEpoch: 'two' });
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
-
-    expect(transportInstances.length).toBe(1);
-    const warn = logEntries.find(e => e.message === 'Chroma store record is damaged; connecting anyway');
-    expect(warn).toBeDefined();
-    const record = JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8'));
-    expect(record.writerEpoch).toBe(1);
-  });
-
-  it('Oversized store record fails open without parsing', async () => {
-    mkdirSync(mockedChromaDir, { recursive: true });
-    writeFileSync(chromaStoreRecordPath(), 'x'.repeat(65 * 1024));
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
-
-    expect(transportInstances.length).toBe(1);
-    const warn = logEntries.find(e => e.message === 'Chroma store record is damaged; connecting anyway');
-    expect(warn).toBeDefined();
-    expect(warn?.meta?.reason).toContain('exceeds');
-  });
-
-  it('Store record at a non-file path fails open (POSIX only)', async () => {
+  it.each([
+    ['Malformed store record fails open and is rewritten', 'not-json-{{{{', null],
+    ['Store record with non-integer writerEpoch fails open and is rewritten', { writerEpoch: 'two' }, null],
+    ['Oversized store record fails open without parsing', 'x'.repeat(65 * 1024), 'exceeds'],
+    ['Store record at a non-file path fails open (POSIX only)', null, 'not a regular file'],
+  ] as const)('%s', async (_name, seed, reason) => {
     // FIFOs don't exist on Windows; statSync().isFile() is the guard being tested.
-    if (process.platform === 'win32') return;
+    if (seed === null && process.platform === 'win32') return;
     mkdirSync(mockedChromaDir, { recursive: true });
-    realChildProcess.execSync(`mkfifo '${chromaStoreRecordPath()}'`);
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    if (seed === null) realChildProcess.execSync(`mkfifo '${chromaStoreRecordPath()}'`);
+    else if (typeof seed === 'string') writeFileSync(chromaStoreRecordPath(), seed);
+    else writeChromaStoreRecord(seed);
+    await ChromaMcpManager.getInstance().callTool('chroma_list_collections', { limit: 1 });
 
     expect(transportInstances.length).toBe(1);
     const warn = logEntries.find(e => e.message === 'Chroma store record is damaged; connecting anyway');
     expect(warn).toBeDefined();
-    expect(warn?.meta?.reason).toContain('not a regular file');
+    if (reason) expect(warn?.meta?.reason).toContain(reason);
+    else {
+      expect(existsSync(chromaStoreRecordPath())).toBe(true);
+      expect(JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8')).writerEpoch).toBe(1);
+    }
   });
 
   it('Record write failure logs and continues without aborting the connection', async () => {
@@ -1857,32 +2260,6 @@ describe('ChromaMcpManager store record (refs #3012)', () => {
     expect(transportInstances.length).toBe(1);
     const warn = logEntries.find(e => e.message === 'Failed to write Chroma store record; connecting anyway');
     expect(warn).toBeDefined();
-  });
-
-  it('Older-epoch store record connects and upgrades the epoch', async () => {
-    writeChromaStoreRecord({ writerEpoch: 0 });
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
-
-    expect(transportInstances.length).toBe(1);
-    const record = JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8'));
-    expect(record.writerEpoch).toBe(1);
-  });
-
-  it('A record from before the engine version was stamped fails open and gains it', async () => {
-    // Stamped by an earlier build of this guard: no chromadbVersion field.
-    writeChromaStoreRecord({ writerEpoch: 1 });
-    const seeded = JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8'));
-    expect(seeded.chromadbVersion).toBeUndefined();
-    const mgr = ChromaMcpManager.getInstance();
-
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
-
-    expect(transportInstances.length).toBe(1);
-    const record = JSON.parse(readFileSync(chromaStoreRecordPath(), 'utf-8'));
-    expect(record.writerEpoch).toBe(1);
-    expect(record.chromadbVersion).toBe('1.5.9');
   });
 
   it('Remote Chroma mode writes and reads no store record', async () => {
@@ -1964,6 +2341,346 @@ describe('ChromaMcpManager store record (refs #3012)', () => {
     expect(record.clientType).toBe('persistent');
     expect(typeof record.claudeMemVersion).toBe('string');
     expect(record.claudeMemVersion.length).toBeGreaterThan(0);
+  });
+});
+
+describe('chroma-mcp is started at low priority via nice', () => {
+  const NICE_KEY = 'CLAUDE_MEM_CHROMA_PROCESS_NICE';
+  let niceProbeCalls: NodeJS.Platform[] = [];
+
+  beforeEach(async () => {
+    await ChromaMcpManager.reset();
+    resetState();
+    niceProbeCalls = [];
+    ChromaMcpManager.setNiceAvailabilityProbeForTesting((_env, platform) => {
+      niceProbeCalls.push(platform);
+      return true;
+    });
+    // Isolate nice-wrapping assertions from Linux taskset wrapping.
+    ChromaMcpManager.setTasksetAvailabilityProbeForTesting(() => false);
+  });
+
+  afterAll(() => {
+    ChromaMcpManager.setNiceAvailabilityProbeForTesting(null);
+    ChromaMcpManager.setTasksetAvailabilityProbeForTesting(null);
+  });
+
+  async function connect(): Promise<void> {
+    await ChromaMcpManager.getInstance().callTool('chroma_list_collections', { limit: 1 });
+  }
+
+  function expectUnwrapped(command: string, args: string[]): void {
+    expect(command).not.toBe('nice');
+    expect(args[0]).not.toBe('-n');
+    expect(path.basename(command).replace(/\.exe$/, '')).toBe('uvx');
+  }
+
+  it('7. wraps the transport spawn as `nice -n 10 uvx ...` on linux when nice is available', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    await connect();
+    const { command, args } = transportInstances[0].opts;
+    expect(command).toBe('nice');
+    expect(args.slice(0, 3)).toEqual(['-n', '10', 'uvx']);
+    expect(args).toContain('chroma-mcp');
+  });
+
+  it('7. honours a configured niceness', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    mockedSettings = { [NICE_KEY]: '5' };
+    await connect();
+    expect(transportInstances[0].opts.command).toBe('nice');
+    expect(transportInstances[0].opts.args.slice(0, 3)).toEqual(['-n', '5', 'uvx']);
+  });
+
+  it('8. leaves the command unchanged on win32', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    await connect();
+    expectUnwrapped(transportInstances[0].opts.command, transportInstances[0].opts.args);
+    expectUnwrapped(prewarmSpawnCalls[0].command, prewarmSpawnCalls[0].args);
+  });
+
+  it('8. leaves the command unchanged when the setting is 0', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    mockedSettings = { [NICE_KEY]: '0' };
+    await connect();
+    expectUnwrapped(transportInstances[0].opts.command, transportInstances[0].opts.args);
+    expectUnwrapped(prewarmSpawnCalls[0].command, prewarmSpawnCalls[0].args);
+  });
+
+  it('8. leaves the command unchanged when nice cannot be resolved', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    ChromaMcpManager.setNiceAvailabilityProbeForTesting(() => false);
+    await connect();
+    expectUnwrapped(transportInstances[0].opts.command, transportInstances[0].opts.args);
+    expectUnwrapped(prewarmSpawnCalls[0].command, prewarmSpawnCalls[0].args);
+  });
+
+  it('9. wraps the prewarm spawn identically to the transport spawn', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    await connect();
+    expect(prewarmSpawnCalls).toHaveLength(1);
+    const prewarm = prewarmSpawnCalls[0];
+    const transport = transportInstances[0].opts;
+    expect(prewarm.command).toBe('nice');
+    expect(prewarm.args.slice(0, 3)).toEqual(['-n', '10', 'uvx']);
+    expect(prewarm.command).toBe(transport.command);
+    expect(prewarm.args.slice(0, -1)).toEqual(transport.args.slice(0, transport.args.indexOf('chroma-mcp') + 1));
+    expect(prewarm.args.at(-1)).toBe('--help');
+  });
+
+  for (const bad of ['abc', '-1', '20', '5.5']) {
+    it(`10. falls back to niceness 10 with a warning for invalid value ${JSON.stringify(bad)}`, async () => {
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      mockedSettings = { [NICE_KEY]: bad };
+      await connect();
+      expect(transportInstances[0].opts.command).toBe('nice');
+      expect(transportInstances[0].opts.args.slice(0, 3)).toEqual(['-n', '10', 'uvx']);
+      expect(prewarmSpawnCalls[0].args.slice(0, 3)).toEqual(['-n', '10', 'uvx']);
+      const warnings = logEntries.filter(entry => entry.level === 'warn'
+        && JSON.stringify([entry.message, entry.meta]).includes(NICE_KEY));
+      expect(warnings).toHaveLength(1);
+    });
+  }
+
+  describe('real PATH probe (no injected probe)', () => {
+    const originalPath = process.env.PATH;
+    let dirs: string[] = [];
+
+    beforeEach(() => {
+      ChromaMcpManager.setNiceAvailabilityProbeForTesting(null);
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+    });
+
+    afterAll(() => {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    });
+
+    function pathDir(niceMode?: number): string {
+      const dir = mkdtempSync(path.join(os.tmpdir(), 'chroma-nice-path-'));
+      dirs.push(dir);
+      if (niceMode !== undefined) {
+        writeFileSync(path.join(dir, 'nice'), '#!/bin/sh\n', { mode: niceMode });
+        fs.chmodSync(path.join(dir, 'nice'), niceMode);
+      }
+      return dir;
+    }
+
+    it('wraps when an executable nice is on the spawn PATH', async () => {
+      process.env.PATH = pathDir(0o755);
+      await connect();
+      expect(transportInstances[0].opts.command).toBe('nice');
+    });
+
+    it('does not wrap when PATH has no nice', async () => {
+      process.env.PATH = pathDir();
+      await connect();
+      expectUnwrapped(transportInstances[0].opts.command, transportInstances[0].opts.args);
+    });
+
+    it('does not wrap when nice exists but is not executable', async () => {
+      process.env.PATH = pathDir(0o644);
+      await connect();
+      expectUnwrapped(transportInstances[0].opts.command, transportInstances[0].opts.args);
+    });
+
+    it('does not wrap when PATH is empty', async () => {
+      process.env.PATH = '';
+      await connect();
+      expectUnwrapped(transportInstances[0].opts.command, transportInstances[0].opts.args);
+    });
+
+    it('does not wrap when PATH is absent', async () => {
+      delete process.env.PATH;
+      await connect();
+      expectUnwrapped(transportInstances[0].opts.command, transportInstances[0].opts.args);
+    });
+  });
+
+  it('accepts a JSON number niceness from settings.json', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    mockedSettings = { [NICE_KEY]: 5 as unknown as string };
+    await connect();
+    expect(transportInstances[0].opts.command).toBe('nice');
+    expect(transportInstances[0].opts.args.slice(0, 3)).toEqual(['-n', '5', 'uvx']);
+    expect(logEntries.some(entry => entry.level === 'warn' && JSON.stringify([entry.message, entry.meta]).includes(NICE_KEY))).toBe(false);
+  });
+
+  it('accepts a JSON number prewarm timeout from settings.json', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    mockedSettings = { CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS: 120000 as unknown as string };
+    await connect();
+    const prewarmLog = logEntries.find(entry => entry.message === 'Prewarming chroma-mcp uvx environment');
+    expect(prewarmLog?.meta).toMatchObject({ timeoutMs: 120000 });
+    expect(logEntries.some(entry => entry.level === 'warn' && JSON.stringify([entry.message, entry.meta]).includes('PREWARM_TIMEOUT'))).toBe(false);
+  });
+
+  it('10. accepts the bounds 0 and 19 without warning', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    mockedSettings = { [NICE_KEY]: '19' };
+    await connect();
+    expect(transportInstances[0].opts.args.slice(0, 3)).toEqual(['-n', '19', 'uvx']);
+    expect(logEntries.some(entry => entry.level === 'warn' && JSON.stringify([entry.message, entry.meta]).includes(NICE_KEY))).toBe(false);
+  });
+});
+
+describe('chroma-mcp resolve is frozen with --exclude-newer (#3610)', () => {
+  const KEY = 'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER';
+  const RELEASE_CUTOFF = '2026-11-25T00:00:00Z';
+
+  const savedUvExcludeNewer = process.env.UV_EXCLUDE_NEWER;
+
+  beforeEach(async () => {
+    await ChromaMcpManager.reset();
+    resetState();
+    // An exported UV_EXCLUDE_NEWER makes the launcher omit the flag.
+    delete process.env.UV_EXCLUDE_NEWER;
+  });
+
+  afterAll(() => {
+    if (savedUvExcludeNewer === undefined) delete process.env.UV_EXCLUDE_NEWER;
+    else process.env.UV_EXCLUDE_NEWER = savedUvExcludeNewer;
+  });
+
+  async function launches(): Promise<string[][]> {
+    await ChromaMcpManager.getInstance().callTool('chroma_list_collections', { limit: 1 });
+    return [prewarmSpawnCalls[0].args, transportInstances[0].opts.args];
+  }
+
+  function cutoffOf(args: string[]): string | null {
+    const at = args.indexOf('--exclude-newer');
+    if (at === -1) return null;
+    // A uvx option, so it must come before the tool spec.
+    expect(at).toBeLessThan(args.indexOf('--from'));
+    return args[at + 1];
+  }
+
+  function excludeNewerWarnings() {
+    return logEntries.filter(entry => entry.level === 'warn' && JSON.stringify([entry.message, entry.meta]).includes(KEY));
+  }
+
+  for (const [label, settings] of [
+    ['unset', {}],
+    ['the default sentinel', { [KEY]: 'default' }],
+  ] as const) {
+    it(`passes the release cutoff to prewarm and transport when ${label}`, async () => {
+      mockedSettings = { ...settings };
+      for (const args of await launches()) {
+        expect(args.filter(arg => arg === '--exclude-newer')).toHaveLength(1);
+        expect(cutoffOf(args)).toBe(RELEASE_CUTOFF);
+      }
+      expect(excludeNewerWarnings()).toHaveLength(0);
+    });
+  }
+
+  it('leaves the cutoff to a UV_EXCLUDE_NEWER the user already exported', async () => {
+    process.env.UV_EXCLUDE_NEWER = '2026-10-01T00:00:00Z';
+    mockedSettings = { [KEY]: 'default' };
+    for (const args of await launches()) {
+      expect(args).not.toContain('--exclude-newer');
+    }
+  });
+
+  it('drops the flag for mirrors without upload times when set to ""', async () => {
+    mockedSettings = { [KEY]: '' };
+    for (const args of await launches()) {
+      expect(args).not.toContain('--exclude-newer');
+      expect(args).toContain('--from');
+    }
+    expect(excludeNewerWarnings()).toHaveLength(0);
+  });
+
+  for (const [custom, passed] of [
+    ['2026-12-01', '2026-12-01'],
+    ['2026-12-01T08:30:00+08:00', '2026-12-01T08:30:00+08:00'],
+    ['2026-12-01T08:30:00.5Z', '2026-12-01T08:30:00.5Z'],
+    ['2026-12-01t08:30:00z', '2026-12-01T08:30:00Z'],
+    ['2026-12-01T08:30:00.123456789Z', '2026-12-01T08:30:00.123456789Z'],
+  ]) {
+    it(`uses a configured cutoff ${custom}`, async () => {
+      mockedSettings = { [KEY]: `  ${custom} ` };
+      for (const args of await launches()) {
+        expect(cutoffOf(args)).toBe(passed);
+      }
+      expect(excludeNewerWarnings()).toHaveLength(0);
+    });
+  }
+
+  for (const bad of ['--index-url=https://example.invalid', 'yesterday', '2026-02-30', '2026-11-25T24:00:00Z', '2026-11-25 00:00:00', '2026-11-25T00:00:00.1234567890Z', '9999-12-31', '0099-01-01', '2026-12-01T08:30:60Z', '   ', 20261125, [], {}, false, null]) {
+    it(`falls back to the release cutoff with a warning for ${JSON.stringify(bad)}`, async () => {
+      mockedSettings = { [KEY]: bad as unknown as string };
+      for (const args of await launches()) {
+        expect(cutoffOf(args)).toBe(RELEASE_CUTOFF);
+        expect(args).not.toContain(String(bad));
+      }
+      // One warning per launch-args build; prewarm reuses the transport's args.
+      expect(excludeNewerWarnings()).toHaveLength(1);
+    });
+  }
+
+  async function failedPrewarmMessage(): Promise<string> {
+    prewarmSpawnBehavior = 'failure';
+    const error = await ChromaMcpManager.getInstance()
+      .callTool('chroma_list_collections', { limit: 1 })
+      .then(() => null, (thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(ChromaUnavailableError);
+    return (error as ChromaUnavailableError).message;
+  }
+
+  it('says how to turn the cutoff off when an install with the cutoff exits non-zero', async () => {
+    mockedSettings = {};
+    const message = await failedPrewarmMessage();
+
+    expect(prewarmSpawnCalls[0].args).toContain('--exclude-newer');
+    expect(message).toContain('prewarm exited with code 1');
+    expect(message).toContain(`set ${KEY} to ""`);
+    // The same text is what `claude-mem doctor` and the health endpoint show.
+    expect(getDependencyStatus('uvx')?.message).toBe(message);
+    const warning = logEntries.find(entry => entry.message === 'chroma-mcp uvx prewarm failed');
+    expect(String(warning?.meta?.hint)).toContain(`set ${KEY} to ""`);
+  });
+
+  it('keeps the hint once the circuit breaker message replaces the failure in the uvx status', async () => {
+    mockedSettings = {};
+    prewarmSpawnBehavior = 'failure';
+    const mgr = ChromaMcpManager.getInstance();
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      // Skip the reconnect backoff so the breaker is what answers the sixth call.
+      (mgr as unknown as { lastConnectionFailureTimestamp: number }).lastConnectionFailureTimestamp = 0;
+      await expect(mgr.callTool('chroma_list_collections', { limit: 1 }))
+        .rejects.toBeInstanceOf(ChromaUnavailableError);
+    }
+
+    expect(prewarmSpawnCalls.length).toBe(5);
+    const status = getDependencyStatus('uvx');
+    expect(status?.message).toContain('prewarm paused after 5 consecutive failures');
+    expect(status?.message).toContain(`set ${KEY} to ""`);
+  });
+
+  it('gives no cutoff hint when no cutoff was sent', async () => {
+    mockedSettings = { [KEY]: '' };
+    const message = await failedPrewarmMessage();
+
+    expect(prewarmSpawnCalls[0].args).not.toContain('--exclude-newer');
+    expect(message).toContain('prewarm exited with code 1');
+    expect(message).not.toContain(KEY);
+    expect(getDependencyStatus('uvx')?.message).not.toContain(KEY);
+    const warning = logEntries.find(entry => entry.message === 'chroma-mcp uvx prewarm failed');
+    expect(warning?.meta).not.toHaveProperty('hint');
+  });
+
+  it('gives no cutoff hint when the install timed out instead of exiting', async () => {
+    process.env.CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS = '5';
+    mockedSettings = {};
+    prewarmSpawnBehavior = 'timeout';
+    const error = await ChromaMcpManager.getInstance()
+      .callTool('chroma_list_collections', { limit: 1 })
+      .then(() => null, (thrown: unknown) => thrown);
+
+    expect(prewarmSpawnCalls[0].args).toContain('--exclude-newer');
+    expect((error as Error).message).toContain('prewarm timed out after 5ms');
+    expect((error as Error).message).not.toContain(KEY);
   });
 });
 

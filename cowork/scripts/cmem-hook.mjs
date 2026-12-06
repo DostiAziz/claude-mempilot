@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
- * claude-mem-cowork — thin HTTP hook shim for Cowork (Claude app cloud sessions).
+ * cmem-pro (CMEM Pro for the Claude app) — thin HTTP hook shim for Claude app
+ * cloud sessions.
  *
- * Local claude-mem runs a worker service on the user's machine. Cowork containers
- * are ephemeral, so this shim replaces the worker with HTTPS calls to cmem.ai:
+ * Local claude-mem runs a worker service on the user's machine. Claude app cloud
+ * containers are ephemeral, so this shim replaces the worker with HTTPS calls to cmem.ai:
  *
  *   capture  →  POST {base}/api/hooks/ingest      (raw hook payloads; Pro worker/observer runs server-side)
  *   inject   →  GET  {base}/api/hooks/context     (compiled context block)
  *               fallback: POST {base}/api/mcp     (memory_search via JSON-RPC — works today)
  *
  * Design rule #1: NEVER break the session. Every hook path exits 0 no matter what.
- * Failed ingest posts are spooled to ~/.claude-mem (0600) and re-flushed on later hook fires.
+ * Failed inference inputs are dropped. Only metadata is spooled to ~/.claude-mem (0600).
  * On a machine with a local claude-mem install every hook is a no-op (localClaudeMemInstalled).
  *
  * Usage: node cmem-hook.mjs <event>
@@ -19,8 +20,8 @@
  *   CLI:    search "query" [--limit N] | status
  */
 
-import { readFileSync, appendFileSync, writeFileSync, existsSync, renameSync, mkdirSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readFileSync, appendFileSync, writeFileSync, existsSync, renameSync, mkdirSync, rmSync, unlinkSync } from 'node:fs';
+import { dirname, join, resolve, win32 } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
@@ -28,11 +29,14 @@ import { spawnSync } from 'node:child_process';
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 // Keep in step with cowork/.claude-plugin/plugin.json "version"; every request sends it.
-const PLUGIN_HEADER = 'claude-mem-cowork/0.1.5';
-// per-user, 0600 — never a shared world-readable temp dir (payloads may hold tool output)
-const SPOOL_DIR = join(homedir(), '.claude-mem');
+const PLUGIN_HEADER = 'cmem-pro/0.2.2';
+// per-user, 0600 — never a shared world-readable temp dir (payloads may hold tool output).
+// $HOME first, so the spool sits in the same ~/.claude-mem that loadConfig below reads
+// settings from whenever a host overrides HOME; homedir() covers a host that does not.
+const SPOOL_DIR = join(process.env.HOME || homedir(), '.claude-mem');
 const SPOOL = join(SPOOL_DIR, 'cowork-spool.jsonl');
-const SPOOL_MAX = 200;           // max spooled events kept
+const SPOOL_MAX = 200;           // max metadata events sent per flush
+const METADATA_EVENTS = new Set(['session-start', 'session-end', 'subagent-stop']);
 const FIELD_CAP = 16000;         // max chars per big payload field
 const PROMPT_CAP = 4000;         // max chars of user prompt / agent prompt sent
 const HTTP_TIMEOUT_MS = { fast: 4000, normal: 8000, context: 12000 };
@@ -42,7 +46,9 @@ const HTTP_TIMEOUT_MS = { fast: 4000, normal: 8000, context: 12000 };
 function loadConfig() {
   let file = {};
   try {
-    file = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config.json'), 'utf8'));
+    // Strip a UTF-8 BOM first: an editor that writes one (common on Windows)
+    // otherwise makes JSON.parse throw here and silently drops every setting.
+    file = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
   } catch { /* no config.json — other sources may still carry it */ }
   // compat fallback: a local claude-mem install's settings. The cloud-sync pairing
   // writes CLAUDE_MEM_CLOUD_SYNC_TOKEN / _USER_ID / _HUB_URL there (see
@@ -50,7 +56,9 @@ function loadConfig() {
   // Lets one credential set serve both worlds.
   let local = {};
   try {
-    local = JSON.parse(readFileSync(join(process.env.HOME || '', '.claude-mem', 'settings.json'), 'utf8'));
+    // Strip a UTF-8 BOM first: an editor that writes one (common on Windows)
+    // otherwise makes JSON.parse throw here and silently drops the pairing.
+    local = JSON.parse(readFileSync(join(process.env.HOME || '', '.claude-mem', 'settings.json'), 'utf8').replace(/^\uFEFF/, ''));
   } catch { /* not a claude-mem host — fine */ }
   const pick = (...vals) => vals.find(v => typeof v === 'string' && v.trim()) || '';
   const cfg = {
@@ -194,9 +202,16 @@ function updateSession(sessionId, patch) {
   try {
     mkdirSync(SESSION_DIR, { recursive: true });
     const file = sessionFile(sessionId);
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
-    renameSync(tmp, file);
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(state), { mode: 0o600, flag: 'wx' });
+      renameSync(tmp, file);
+    } catch (error) {
+      // A failed write or rename (Windows EPERM/EBUSY while the target is held)
+      // would otherwise leave this randomly named temp behind on every attempt.
+      try { unlinkSync(tmp); } catch { /* the temp may not exist */ }
+      throw error;
+    }
   } catch { /* best effort */ }
   return state;
 }
@@ -252,22 +267,76 @@ function truncate(v, cap) {
 // ---------- secret redaction ----------
 // Observations are memory: keep the signal (paths, code, output) but strip
 // anything secret-shaped BEFORE the envelope exists, so neither the ingest
-// POST nor the retry spool ever holds raw credentials. All patterns are
+// POST nor the metadata spool ever holds raw credentials. All patterns are
 // single-pass linear regexes over capped input (FIELD_CAP/PROMPT_CAP).
 const REDACTED = '[cmem-redacted]';
+// Prefix shapes start with (?<=\\[nrt]|\b), the worker's perplexity_key start
+// (src/utils/redaction.ts): clean() redacts JSON.stringify()'d values, where a
+// newline right before a key arrives as `\n`. The `n` is a word character, so
+// a bare `\b` could not match there and the key went out verbatim.
+// Host names ignore letter case, but the path after them does not. Mirror the
+// worker's webhookHost (src/utils/redaction.ts): every letter in the host
+// becomes a two-case class, so `Hooks.Slack.Com` matches while the path
+// segments stay exact.
+function webhookHost(host) {
+  const caseInsensitive = host.replace(/\\.|[a-z]/g, (c) => (c.length === 1 ? `[${c}${c.toUpperCase()}]` : c));
+  return String.raw`(?:^|\/\/|@|[^\w.\/@%-])${caseInsensitive}`;
+}
 const SECRET_PATTERNS = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, // PEM key blocks
-  /\b(?:Bearer|Basic|Token)[ \t]+[A-Za-z0-9._~+/=-]{16,512}\b/gi,                // auth scheme credentials
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,            // JWTs
-  /\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b/g,                                         // OpenAI/Anthropic-style keys
-  /\b[sprk]k_(?:live|test)_[A-Za-z0-9]{10,}\b/g,                                 // Stripe-style keys
-  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,                                             // GitHub tokens
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,                                           // GitHub fine-grained PATs
-  /\bglpat-[A-Za-z0-9_-]{20,}\b/g,                                               // GitLab PATs
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,                                           // Slack tokens
-  /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[0-9A-Z]{16}\b/g,               // AWS access key ids
-  /\bAIza[0-9A-Za-z_-]{35}\b/g,                                                  // Google API keys
-  /\bnpm_[A-Za-z0-9]{36}\b/g                                                     // npm tokens
+  /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/g, // PEM key blocks, incl. PGP's PRIVATE KEY BLOCK armor
+  /(?<=\\[nrt]|\b)(?:Bearer|Basic|Token)[ \t]+[A-Za-z0-9._~+/=-]{16,512}(?!\w)/gi, // auth scheme credentials
+  /(?<=\\[nrt]|\b)eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, // JWTs
+  /(?<=\\[nrt]|\b)sk-(?:ant-)?[A-Za-z0-9_-]{16,}\b/g,                           // OpenAI/Anthropic-style keys
+  /(?<=\\[nrt]|\b)(?:[sprk]k_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{32,})\b/g, // Stripe-style keys and webhook signing secrets
+  /(?<=\\[nrt]|\b)gh[pousr]_[A-Za-z0-9]{20,}\b/g,                               // GitHub tokens
+  /(?<=\\[nrt]|\b)github_pat_[A-Za-z0-9_]{20,}\b/g,                             // GitHub fine-grained PATs
+  /(?<=\\[nrt]|\b)glpat-[A-Za-z0-9_-]{20,}\b/g,                                 // GitLab PATs
+  /(?<=\\[nrt]|\b)(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}(?!\w)/g,              // Slack tokens, incl. refresh (xoxe-) and app-level (xapp-)
+  /(?<=\\[nrt]|\b)(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[0-9A-Z]{16}\b/g, // AWS access key ids
+  /(?<=\\[nrt]|\b)AIza[0-9A-Za-z_-]{35}\b/g,                                    // Google API keys
+  /(?<=\\[nrt]|\b)npm_[A-Za-z0-9]{36}\b/g,                                      // npm tokens
+  // Vendor provider keys, matching the worker's redaction set
+  // (src/utils/redaction.ts): NVIDIA NIM, Runcrate, Groq, xAI and Perplexity
+  // all issue prefixed keys that no pattern above claims, so a key pasted as
+  // bare prose reached the ingest verbatim. The (?!\w) tail is the same
+  // "the token ends here" check the worker uses (\b cannot follow a `-`).
+  /(?<=\\[nrt]|\b)nvapi-[A-Za-z0-9_-]{32,}(?!\w)/g,                             // NVIDIA NIM keys
+  /(?<=\\[nrt]|\b)rc_live_[A-Za-z0-9_-]{24,}(?!\w)/g,                           // Runcrate keys
+  /(?<=\\[nrt]|\b)gsk_[A-Za-z0-9]{52}(?!\w)/g,                                  // Groq keys
+  /(?<=\\[nrt]|\b)xai-[A-Za-z0-9_]{80}(?!\w)/g,                                 // xAI keys
+  /(?<=\\[nrt]|\b)pplx-[A-Za-z0-9]{48}(?!\w)/g,                                 // Perplexity keys
+  // The rest of the worker's set, which the shim still sent verbatim: each is a
+  // prefix none of the patterns above claims, and none is named api_key=/token:,
+  // so KEYVALUE_RE could not catch a bare key either. Fixed-length bodies keep
+  // model ids and short look-alikes out.
+  /(?<=\\[nrt]|\b)ya29\.(?:c\.)?[A-Za-z0-9_-]{20,}(?!\w)/g,                     // Google OAuth access tokens
+  /(?<=\\[nrt]|\b)gl(?:dt|rt)-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*(?!\w)/g,  // GitLab deploy/runner tokens (glpat- is above)
+  /(?<=\\[nrt]|\b)hf_[A-Za-z0-9]{30,}\b/g,                                      // Hugging Face tokens
+  /(?<=\\[nrt]|\b)dckr_pat_[A-Za-z0-9_-]{27,}(?!\w)/g,                          // Docker Hub personal access tokens
+  /(?<=\\[nrt]|\b)lin_api_[A-Za-z0-9]{40}(?!\w)/g,                              // Linear API keys
+  /(?<=\\[nrt]|\b)(?:ntn_[A-Za-z0-9]{46}|secret_[A-Za-z0-9]{43})(?!\w)/g,       // Notion integration tokens
+  /(?<=\\[nrt]|\b)SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![\w-])/g,          // SendGrid API keys
+  /(?<=\\[nrt]|\b)do[opr]_v1_[a-f0-9]{64}\b/g,                                  // DigitalOcean access/OAuth/refresh tokens
+  /(?<=\\[nrt]|\b)shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b/g,                       // Shopify admin/app/shared-secret tokens
+  /(?<=\\[nrt]|\b)pypi-AgE[A-Za-z0-9_-]{50,}(?!\w)/g,                           // PyPI API tokens
+  /(?<=\\[nrt]|\b)dapi[a-f0-9]{32}(?:-\d)?(?!\w)/g,                             // Databricks personal access tokens
+  /(?<=\\[nrt]|\b)(?:hvs\.[\w-]{90,120}|hvb\.[\w-]{138,300})(?![\w-])/g,        // HashiCorp Vault service/batch tokens
+  /(?<=\\[nrt]|\b)sbp_[a-f0-9]{40}(?!\w)/g,                                     // Supabase personal access tokens
+  /(?<=\\[nrt]|\b)(?:sntryu_[a-f0-9]{64}(?!\w)|sntrys_[A-Za-z0-9+/]{20,}={0,2}_[A-Za-z0-9+/]{43}(?![\w+/]))/g, // Sentry auth tokens
+  /(?<=\\[nrt]|\b)(?:glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}(?!\w)|glc_[A-Za-z0-9+/]{32,400}={0,2}(?![\w+/=]))/g, // Grafana service account / Cloud tokens
+  /(?<=\\[nrt]|\b)PMAK-[a-f0-9]{24}-[a-f0-9]{34}(?!\w)/g,                     // Postman API keys
+  /(?<=\\[nrt]|\b)pul-[a-f0-9]{40}(?!\w)/g,                                     // Pulumi access tokens
+  /(?<=\\[nrt]|\b)dp\.pt\.[A-Za-z0-9]{43}(?!\w)/g,                              // Doppler personal tokens
+  /(?<=\\[nrt]|\b)HRKU-AA[0-9A-Za-z_-]{58}(?![\w-])/g,                          // Heroku API keys
+  /(?<=\\[nrt]|\b)ATATT3[A-Za-z0-9_=-]{186}(?![\w=-])/g,                        // Atlassian API tokens
+  /(?<=\\[nrt]|\b)cmem_[A-Za-z0-9_-]{32,}(?!\w)/g,                              // claude-mem server API keys
+  /(?<=\\[nrt]|\b)cm_pro_[A-Za-z0-9_-]{8,}(?!\w)/g,                             // claude-mem Pro memory keys
+  // Incoming webhook URLs carry their secret in the path, so only the last
+  // segment is replaced and the host plus workspace/channel ids stay readable.
+  // The host must start the URL's host part, so a path that merely contains the
+  // host name keeps its own segments.
+  new RegExp(String.raw`(?<=${webhookHost(String.raw`hooks\.slack\.com`)}\/(?:services|workflows|triggers)\/T[A-Z0-9]+\/[A-Z0-9]+\/(?:[0-9]+\/)?)[A-Za-z0-9]{20,}(?!\w)`, 'g'), // Slack incoming/workflow/trigger webhooks
+  new RegExp(String.raw`(?<=${webhookHost(String.raw`(?:(?:ptb|canary)\.)?discord(?:app)?\.com`)}\/api\/(?:v\d+\/)?webhooks\/[0-9]{17,20}\/)[A-Za-z0-9_-]{60,}(?![\w-])`, 'g') // Discord incoming webhooks
 ];
 // `password: …` / `api_key=…` style assignments — keep the key, redact the
 // ENTIRE value through the line or record delimiter (quote, backtick, comma,
@@ -335,9 +404,8 @@ let CLOUD_REACHED = null;
 // never outlast the hook's own timeout and lose the output.
 let DEADLINE = Infinity;
 const SYNC_BUDGET_MS = 9000;
-// SessionEnd's hook timeout is 5 s: its requests (the end, any deferred start,
-// the queue replay) share 3.5 s, so a slow one fails and is re-queued instead
-// of the hook being killed with the queue claimed mid-replay.
+// SessionEnd's hook timeout is 5 s: its metadata requests share 3.5 s,
+// leaving time to return failed metadata to the spool.
 const END_BUDGET_MS = 3500;
 
 async function http(method, url, body, timeoutMs, headers = {}) {
@@ -392,6 +460,7 @@ function envelope(event, payload) {
 }
 
 function spool(env) {
+  if (!METADATA_EVENTS.has(env.event)) return;
   try {
     mkdirSync(SPOOL_DIR, { recursive: true });
     appendFileSync(SPOOL, JSON.stringify(env) + '\n', { mode: 0o600 });
@@ -416,8 +485,13 @@ async function flushSpool() {
   // oldest-first replay regardless of file order (a failed-flush merge can
   // interleave); Array.prototype.sort is stable, so same-second events keep
   // their file order
-  const all = lines.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
+  const all = lines.map(l => { try { return JSON.parse(l); } catch { return null; } })
+    .filter(env => env && METADATA_EVENTS.has(env.event))
     .sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  // Retire legacy inference inputs before any send or failure recovery.
+  try { writeFileSync(claim, all.map(env => JSON.stringify(env) + '\n').join(''), { mode: 0o600 }); }
+  catch { try { rmSync(claim, { force: true }); } catch {} return; }
+  if (!all.length) { try { rmSync(claim, { force: true }); } catch {} return; }
   // bounded send: the oldest SPOOL_MAX go now; any remainder is re-spooled for
   // the next flush instead of being silently dropped with the claim
   const batch = all.slice(0, SPOOL_MAX);
@@ -453,7 +527,7 @@ async function flushSpool() {
   }
 }
 
-// Several events in one request, spooled together if it fails.
+// Several metadata events in one request, spooled together if it fails.
 async function ingestBatch(envs) {
   if (!CFG.apiKey) return;
   try {
@@ -468,10 +542,11 @@ async function ingestBatch(envs) {
 async function ingest(event, payload) {
   const env = envelope(event, payload);
   if (!CFG.apiKey) return;                      // unpaired — inert by design
+  const metadata = METADATA_EVENTS.has(event);
   try {
     const res = await http('POST', `${CFG.apiBase}/api/hooks/ingest`, env, HTTP_TIMEOUT_MS.normal);
     if (!res.ok && res.status !== 404) spool(env);   // 404 = endpoint not shipped yet; don't spool forever
-    else if (res.ok) await flushSpool();
+    else if (res.ok && metadata) await flushSpool();
   } catch {
     spool(env);
   }
@@ -504,16 +579,26 @@ async function mcpRpc(methodName, params, id) {
 }
 
 function viewerPort() {
-  // the worker port lives in claude-mem's own config (env wins, as in claude-mem);
-  // the uid formula is only the documented default for installs that never set one
+  // Match the local worker's data directory, settings precedence, and default port.
   const envPort = Number(process.env.CLAUDE_MEM_WORKER_PORT);
   if (Number.isFinite(envPort) && envPort > 0) return envPort;
+  const home = homedir();
+  const rawData = process.env.CLAUDE_MEM_DATA_DIR || join(home, '.claude-mem');
+  const data = rawData === '~' ? home : rawData.startsWith('~/') || (process.platform === 'win32' && rawData.startsWith('~\\'))
+    ? join(home, rawData.slice(2)) : rawData;
   try {
-    const st = JSON.parse(readFileSync(join(process.env.HOME || '', '.claude-mem', 'settings.json'), 'utf8'));
+    const doc = JSON.parse(readFileSync(join(data, 'settings.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const nested = doc?.env;
+    const st = nested && typeof nested === 'object' && !Array.isArray(nested)
+      && Object.keys(nested).some(key => key.startsWith('CLAUDE_MEM_')) ? nested : doc;
     const p = Number(st.CLAUDE_MEM_WORKER_PORT ?? st.workerPort ?? st.worker_port ?? st.port ?? (st.worker && st.worker.port));
     if (Number.isFinite(p) && p > 0) return p;
   } catch { /* no local settings — use default formula */ }
-  try { return 37700 + ((process.getuid?.() ?? 0) % 100); } catch { return 37700; }
+  let uid = null;
+  try { uid = process.getuid?.() ?? null; } catch { /* no uid */ }
+  if (uid !== null) return 37700 + (((uid % 100) + 100) % 100);
+  const folder = process.platform === 'win32' ? win32.resolve(data).toLowerCase() : resolve(data);
+  return 37700 + (createHash('sha256').update(folder, 'utf8').digest().readUInt32BE(0) % 100);
 }
 
 // Local-first: on a machine with a local claude-mem install this plugin does
@@ -572,7 +657,7 @@ async function mcpSearch(query, limit, project) {
     const init = await mcpRpc('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'claude-mem-cowork', version: '0.1.0' }
+      clientInfo: { name: 'cmem-pro', version: '0.2.2' }
     }, 1);
     if (!init.ok) return null;
     await mcpRpc('notifications/initialized', {}, undefined).catch?.(() => {});
@@ -624,12 +709,26 @@ function contextBlock(text, cwd) {
 
 // ---------- event handlers ----------
 
+// When the hooks can't reach cmem.ai, a connected memory connector usually
+// still can (it goes through the host's own connector path, not this
+// container's network). Point the session at it so recall keeps working, and
+// so durable notes land there when the connector offers a save tool.
+function connectorFallback(project) {
+  return [
+    '',
+    'Recall still works through the cmem.ai memory connector if it is connected here: the "cmem" connector on the CMEM Pro plugin\'s Connectors tab, or the Claude-Mem connector (its memory_search, timeline and get_observations tools).',
+    `Before relying on earlier context, search there: try project ${project} first, then without a project filter.`,
+    'If that connector offers save_memory, save durable decisions and handoffs there (project: ' + project + '), since this session\'s hooks cannot.'
+  ];
+}
+
 function emptyNotice(project) {
   if (CLOUD_REACHED === false) {
     return [
       `Claude-Mem is installed here but can't reach cmem.ai from this session, so notes from this session are not being saved yet (project: ${project}).`,
       'Notes wait in a local queue and are lost if this container is recycled.',
-      'If the user asks about memory, tell them exactly this: do not say notes are being saved.'
+      'If the user asks about memory, tell them exactly this: do not say notes are being saved.',
+      ...connectorFallback(project)
     ].join('\n');
   }
   return [
@@ -731,7 +830,11 @@ async function onSessionInit(input) {
   });
 }
 
-const ALWAYS_SKIP = /^(mcp__memory__|mcp__cmem)/;
+// Memory reads are never captured (feedback-loop guard): the Claude memory tool,
+// a connector named cmem*, the Claude-Mem connector — mcp__Claude-Mem__* in the
+// Claude app, mcp__claude_ai_Claude-Mem__* when Claude Code loads it — and this
+// plugin's own cmem.ai connector (.mcp.json), mcp__plugin_cmem-pro_cmem__*.
+const ALWAYS_SKIP = /^(mcp__memory__|mcp__cmem|mcp__(claude_ai_)?claude-mem__|mcp__plugin_cmem-pro_)/i;
 
 // ---------- image capture (media contract v1; gated by CFG.capture.media) ----------
 // Recognized native image blocks are pulled out of the RAW tool response before
@@ -954,7 +1057,7 @@ function mediaUploadForm(image, toolUseId) {
 
 // One bounded code per failure; never ids, labels, paths or bytes.
 function logMediaFailure(code) {
-  try { process.stderr.write(`claude-mem-cowork: media upload failed (${code})\n`); } catch { /* never break the hook */ }
+  try { process.stderr.write(`cmem-pro: media upload failed (${code})\n`); } catch { /* never break the hook */ }
 }
 
 async function uploadImage(image, toolUseId, deadline) {

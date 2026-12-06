@@ -26,6 +26,7 @@ import { acquireSpawnLock, releaseSpawnLock } from '../shared/worker-spawn-gate.
 import { isPidAlive } from '../supervisor/process-registry.js';
 import { reclaimGhostListeningPort } from '../shared/port-reclaim.js';
 import { isWorkerAutostartDisabled } from '../shared/worker-autostart.js';
+import { InvalidWorkerUrlError, normalizeWorkerBaseUrl } from '../shared/worker-url.js';
 
 /**
  * Windows spawn cooldown, keyed to evidence rather than time (plan-15 step 7,
@@ -116,13 +117,13 @@ const BOOT_FAILURE_DIAGNOSTIC_TEXT: Record<WorkerBootFailureCategory, { headline
  * A worker we spawned is dead and not serving after boot (#3557). This covers
  * both a worker that never bound the port and one that bound, then crashed —
  * this path cannot tell them apart, so the diagnosis stays neutral rather than
- * claiming "never bound". Drop the durable markers so the next session start
- * can tell the user, and emit the telemetry event that closes the measurement
- * hole — every other boot dies silently today. Best-effort: capture must never
- * break because a marker or an event could not be written.
+ * claiming "never bound". Append the diagnostic to logs/runner-errors.log and
+ * emit the telemetry event that closes the measurement hole — every other boot
+ * dies silently today. Best-effort: capture must never break because the log
+ * line or the event could not be written.
  *
  * `bootFailure` is probeWorkerBootFailure's reproduction of the crash, when it
- * got one; it goes into the local marker only (telemetry stays a closed enum).
+ * got one; it goes into the local log only (telemetry stays a closed enum).
  */
 async function recordWorkerBootFailure(
   port: number,
@@ -144,10 +145,8 @@ async function recordWorkerBootFailure(
     const logsDir = path.join(dataDir, 'logs');
     mkdirSync(logsDir, { recursive: true });
     appendFileSync(path.join(logsDir, 'runner-errors.log'), diagnostic + '\n\n');
-    mkdirSync(dataDir, { recursive: true });
-    writeFileSync(path.join(dataDir, 'CAPTURE_BROKEN'), diagnostic + '\n');
   } catch (error) {
-    logger.warn('SYSTEM', 'Failed to persist worker boot-failure marker', {},
+    logger.warn('SYSTEM', 'Failed to persist worker boot-failure diagnostic', {},
       error instanceof Error ? error : new Error(String(error)));
   }
 
@@ -199,10 +198,25 @@ export async function ensureWorkerStarted(
   // on it, but never launch, kill or reclaim anything (and leave its PID file
   // alone). Read fresh: this runs in long-lived processes (the MCP server).
   const settingsPath = path.join(SettingsDefaultsManager.get('CLAUDE_MEM_DATA_DIR'), 'settings.json');
-  if (isWorkerAutostartDisabled(SettingsDefaultsManager.loadFromFile(settingsPath))) {
-    if (await waitForHealth(port, 1000)) {
-      const ready = await waitForReadiness(port, getPlatformTimeout(HOOK_TIMEOUTS.READINESS_WAIT));
+  const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
+  if (isWorkerAutostartDisabled(settings)) {
+    let explicitWorkerOrigin: string | undefined;
+    try {
+      explicitWorkerOrigin = normalizeWorkerBaseUrl(settings.CLAUDE_MEM_WORKER_URL) || undefined;
+    } catch (error: unknown) {
+      if (!(error instanceof InvalidWorkerUrlError)) throw error;
+      logger.error('SYSTEM', 'Invalid worker URL; not probing or launching a worker', {}, error);
+      lastWorkerBootFailure = error.message;
+      return 'dead';
+    }
+    if (await waitForHealth(port, 1000, explicitWorkerOrigin)) {
+      const ready = await waitForReadiness(port, getPlatformTimeout(HOOK_TIMEOUTS.READINESS_WAIT), explicitWorkerOrigin);
       return ready ? 'ready' : 'warming';
+    }
+    if (explicitWorkerOrigin) {
+      logger.info('SYSTEM', 'No worker answered at CLAUDE_MEM_WORKER_URL — not launching one');
+      lastWorkerBootFailure = `no worker answered at ${explicitWorkerOrigin}`;
+      return 'dead';
     }
     logger.info('SYSTEM', 'CLAUDE_MEM_WORKER_AUTOSTART=false and no worker is running — not launching one');
     return 'dead';
@@ -359,8 +373,8 @@ export async function ensureWorkerStarted(
       spawnedPid = spawnDaemon(workerScriptPath, port);
       if (spawnedPid === undefined) {
         logger.error('SYSTEM', 'Failed to spawn worker daemon');
-        // The launch itself failed (no Bun runtime, Start-Process refused):
-        // as deterministic as a boot crash, so it also starts the cooldown.
+        // The launch itself failed (no Bun runtime, spawn refused): as
+        // deterministic as a boot crash, so it also starts the cooldown.
         lastWorkerBootFailure = getLastWorkerDaemonLaunchError();
         markWorkerBootCrashed(lastWorkerBootFailure ?? 'The worker daemon could not be launched (see the claude-mem log for the spawn error).');
         await recordWorkerBootFailure(port, undefined, lastWorkerBootFailure, 'launch_failed');

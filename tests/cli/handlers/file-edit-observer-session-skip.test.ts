@@ -86,7 +86,7 @@ describe('fileEditHandler internal observer sessions', () => {
     expect(result.suppressOutput).toBe(true);
     expect(result.exitCode).toBe(0);
     expect(workerCallLog).toEqual([]);
-    expect(spooledEntries()).toEqual([]);
+    expect(await spooledEntries()).toEqual([]);
     expect(nudgeLog).toEqual([]);
   });
 
@@ -103,8 +103,8 @@ describe('fileEditHandler internal observer sessions', () => {
 
     expect(result.continue).toBe(true);
     expect(workerCallLog).toEqual([]);
-    expect(nudgeLog).toEqual(['/api/spool/nudge']);
-    expect(spooledEntries()).toEqual([{
+    expect(nudgeLog).toEqual([]);
+    expect(await spooledEntries()).toEqual([{
       kind: 'file_edit',
       payload: {
         contentSessionId: 'user-session-file-edit',
@@ -113,6 +113,7 @@ describe('fileEditHandler internal observer sessions', () => {
         toolInput: { filePath: '/tmp/file-edit-project/a.ts', edits: [{ oldText: 'before', newText: 'after' }] },
         toolResponse: { success: true },
         cwd: '/tmp/file-edit-project',
+        eventOccurredAtEpochMs: expect.any(Number),
       },
       enqueuedAtEpochMs: expect.any(Number),
     }]);

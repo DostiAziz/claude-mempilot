@@ -1,9 +1,27 @@
 // Human requests own the top level. Agent work and observations are evidence
 // beneath a proven native conversation, never substitutes for a human ask.
+import { createHash } from 'node:crypto';
+import { canonicalJson } from '../sync/CanonicalContent.js';
 import { bucketFileAvailable, copyCoversSource, fileUrl, mergeProducts, productsFromDeliverable, productsFromObservation, productsFromToolUse, servableFile } from './work-product.mjs';
 import { NO_PROJECT, projectRoot } from './session-project.mjs';
+import { REQUEST_ASK_CHARS, REQUEST_RECORD_LIMIT } from './request-limits.mjs';
 
-export function requestText(value, max = 1200) {
+// The card shows at most four thumbnails: the card strip in both existing
+// galleries shows four (MAX_CARD_THUMBNAILS in src/ui/viewer/utils/media.ts,
+// THUMBNAIL_LIMIT in claude-mem-pro's observation-media/media.ts).
+export const REQUEST_MEDIA_PREVIEW_LIMIT = 4;
+
+/** The request's images for its card: how many distinct images its observations
+ * link, and the newest few by observation recency. `activity` is newest first.
+ * An image several observations link counts once. No images, no summary. */
+export function requestMediaSummary(activity) {
+  const refs = new Map();
+  for (const entry of activity) for (const ref of entry.media?.attachments ?? []) if (!refs.has(ref.id)) refs.set(ref.id, ref);
+  if (!refs.size) return null;
+  return { count: refs.size, preview: [...refs.values()].slice(0, REQUEST_MEDIA_PREVIEW_LIMIT) };
+}
+
+export function requestText(value, max = REQUEST_ASK_CHARS) {
   if (typeof value !== 'string') return null;
   const requestSection = value.match(/^\s*#{1,2}\s+My request\s*:\s*(?:\r?\n)?([\s\S]*)$/im);
   const text = (requestSection?.[1] ?? value)
@@ -65,6 +83,33 @@ export function humanRequestTitle(original) {
 
 export const isConversationKey = (value) => { try { const parsed = JSON.parse(value); return Array.isArray(parsed) && parsed[0] === 'conversation' && parsed.length === 3; } catch { return false; } };
 
+export const FOCUS_ASK_CHARS = 400;
+
+/** The title a request starts with when code, not a model, starts it (the judge, or the owner declining a suggestion):
+ * the first sentence of its opening ask as the refresh reads that ask (the FOCUS_ASK_CHARS that grouping-input shows,
+ * which is also what the judge titles from), copied. Section 3 of the request-progress skill replaces it with a
+ * written one. */
+export function placeholderTitleFromAsk(askText) {
+  const ask = requestText(askText ?? null, FOCUS_ASK_CHARS);
+  return humanRequestTitle(ask) || requestText(ask, 120) || 'Untitled request';
+}
+
+/** A title or an ask as two are compared: link targets and markdown marks dropped, lower case, spaces collapsed (line
+ * breaks too), closing punctuation trimmed. */
+function comparableWords(text) {
+  return String(text ?? '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_`#]/g, '')
+    .toLowerCase().replace(/\s+/g, ' ').trim().replace(/[\s.!?…:;,]+$/u, '');
+}
+
+/** Whether a title copies its request's opening ask: the placeholder code cuts from the ask, or words the ask starts
+ * with (a first sentence a grouping answer copied as typed, a trimmed copy). The one rule for both a title still owed
+ * (hasPlaceholderTitle) and a written title refused (writtenTitle), so no title it accepts is owed again next run. */
+export function copiesOpeningAsk(title, askText) {
+  const words = comparableWords(title);
+  if (words === comparableWords(placeholderTitleFromAsk(askText))) return true;
+  return words.length > 0 && comparableWords(requestText(askText ?? null, FOCUS_ASK_CHARS)).startsWith(words);
+}
+
 export function conversationKey(session) {
   if (!session?.content_session_id || !session?.platform_source) return null;
   return JSON.stringify(['conversation', session.platform_source, session.content_session_id]);
@@ -82,9 +127,10 @@ export function originalFor(session, prompts) {
   const ordered = prompts.filter((prompt) => prompt.session_db_id === session.id)
     .sort((a, b) => (a.prompt_number ?? Infinity) - (b.prompt_number ?? Infinity) || (a.created_at_epoch ?? 0) - (b.created_at_epoch ?? 0) || a.id - b.id);
   const first = ordered.find((prompt) => isHumanActionRequest(prompt.prompt_text));
-  if (isHumanActionRequest(session.user_prompt) && (!first || first.prompt_number > 1)) return { text: requestText(session.user_prompt), source: 'session-initial-request', sourceId: session.id, url: `/api/work-view/evidence/session/${session.id}`, promptNumber: 1, atEpoch: session.started_at_epoch ?? null };
+  const initial = () => ({ text: requestText(session.user_prompt), source: 'session-initial-request', sourceId: session.sharedOnly ? null : session.id, url: session.sharedOnly ? null : `/api/work-view/evidence/session/${session.id}`, ...(session.sharedOnly ? { sourceIdentity: { kind: 'session', conversation: conversationKey(session) } } : {}), promptNumber: 1, atEpoch: session.started_at_epoch ?? null });
+  if (isHumanActionRequest(session.user_prompt) && (!first || first.prompt_number > 1)) return initial();
   if (first) return { text: requestText(first.prompt_text), source: 'user-prompt', sourceId: first.id, url: `/api/work-view/evidence/prompt/${first.id}`, promptNumber: first.prompt_number, atEpoch: first.created_at_epoch ?? null };
-  if (isHumanActionRequest(session.user_prompt)) return { text: requestText(session.user_prompt), source: 'session-initial-request', sourceId: session.id, url: `/api/work-view/evidence/session/${session.id}`, promptNumber: 1, atEpoch: session.started_at_epoch ?? null };
+  if (isHumanActionRequest(session.user_prompt)) return initial();
   return null;
 }
 
@@ -96,9 +142,14 @@ export function originalFor(session, prompts) {
 // producer recorded it directly. A group with a recorded project root keeps
 // every conversation the ledger assigned to it; a group whose root is unknown
 // stays inside the one its members show.
-export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger = null } = {}) {
+export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger = null, onProductFile = null, localFiles = true, getProjectRoot = projectRoot } = {}) {
   const sessions = new Map((records.sessions ?? []).map((session) => [session.id, session]));
   const prompts = records.prompts ?? [];
+  const promptsBySession = new Map();
+  for (const prompt of prompts) {
+    if (!promptsBySession.has(prompt.session_db_id)) promptsBySession.set(prompt.session_db_id, []);
+    promptsBySession.get(prompt.session_db_id).push(prompt);
+  }
   const flattened = (view.agents ?? []).flatMap((agent) => (agent.work ?? []).map((item) => ({ ...item, agentId: agent.id, agentLabel: agent.label, agentSessionId: agent.sessionId })));
   const subagentIds = new Set((view.agents ?? []).filter((agent) => agent.isSubagent).map((agent) => agent.id));
   const activityPool = new Map();
@@ -137,10 +188,10 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
   // members show now: the anchor's, else the one repository its other members went to. Members in any
   // other repository are not part of it.
   const rootFromMembers = (groupId, group) => {
-    const anchorRoot = projectRoot(sessionsByKey.get(group.anchor)?.project);
+    const anchorRoot = getProjectRoot(sessionsByKey.get(group.anchor)?.project);
     if (anchorRoot) return anchorRoot;
     const memberRoots = new Set(Object.entries(ledger.groups.conversations).filter(([, id]) => id === groupId)
-      .map(([key]) => projectRoot(sessionsByKey.get(key)?.project)).filter(Boolean));
+      .map(([key]) => getProjectRoot(sessionsByKey.get(key)?.project)).filter(Boolean));
     return memberRoots.size === 1 ? [...memberRoots][0] : NO_PROJECT;
   };
   // The root of a group whose stored root is unknown: a group decided before roots were recorded takes
@@ -152,7 +203,7 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
       if (!derivedRoots.has(groupId)) derivedRoots.set(groupId, rootFromMembers(groupId, group));
       return derivedRoots.get(groupId);
     }
-    return projectRoot(sessionsByKey.get(group?.anchor)?.project);
+    return getProjectRoot(sessionsByKey.get(group?.anchor)?.project);
   };
   // A group with a recorded project root keeps every conversation the ledger assigned to it: `apply`
   // decided that membership against the root, and a decision may name a root its members did not all
@@ -163,7 +214,7 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
     if (!groupId) return null;
     const storedRoot = ledger.groups.groups[groupId]?.projectRoot;
     if (typeof storedRoot === 'string' && storedRoot !== NO_PROJECT) return groupId;
-    const own = projectRoot(session?.project), expected = groupRoot(groupId);
+    const own = getProjectRoot(session?.project), expected = groupRoot(groupId);
     return own == null || expected == null || own === expected || (storedRoot === NO_PROJECT && own === NO_PROJECT) ? groupId : null;
   };
   const requests = new Map(), unlinkedWork = [];
@@ -188,10 +239,12 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
 
   // 1. Requests from prompts: every ungrouped conversation with a substantive
   // human ask, and every group, whether or not any work was recorded yet.
-  for (const [key, session] of sessionsByKey) {
+  // Equal-time asks must choose the same original on every replica, whose
+  // local session IDs and read order can differ after canonical sync.
+  for (const [key, session] of [...sessionsByKey].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     // Its work is filed under the request ids the producer recorded.
     if (explicitIds.has(key) || ledger?.groups?.ignored?.[key]) continue;
-    const original = originalFor(session, prompts);
+    const original = originalFor(session, promptsBySession.get(session.id) ?? []);
     if (!original) continue;
     const groupId = groupFor(key, session);
     addProject(requestFor(groupId ? JSON.stringify(['overall-request', groupId]) : key, { key, original, groupId }), session.project);
@@ -216,7 +269,7 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
       unlinkedWork.push({ ...item, reason: 'multiple-explicit-requests-without-item-link' });
       continue;
     }
-    let original = session ? originalFor(session, prompts) : null;
+    let original = session ? originalFor(session, promptsBySession.get(session.id) ?? []) : null;
     const explicitText = isHumanActionRequest(item.requestText) ? requestText(item.requestText) : null;
     if (!original && explicit && explicitText) original = { text: explicitText, source: 'explicit-work-state-request', sourceId: item.id, url: item.url, promptNumber: null, atEpoch: item.lastUpdateEpoch ?? null };
     if (!original || (!key && !explicit)) {
@@ -231,7 +284,7 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
     }
     const groupId = !explicit ? groupFor(key, session) : null;
     // One request id names one request per project root; worktrees of a repo share it.
-    const root = projectRoot(session?.project) ?? projectRoot(item.project);
+    const root = getProjectRoot(session?.project) ?? getProjectRoot(item.project);
     const id = explicit ? JSON.stringify(root == null ? ['explicit-request', explicit] : ['explicit-request', root, explicit]) : groupId ? JSON.stringify(['overall-request', groupId]) : key;
     const request = requestFor(id, { key, original, groupId, explicit, explicitText });
     addProject(request, session?.project);
@@ -260,31 +313,53 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
   for (const observation of records.productObservations ?? []) attach(sessionsByMemory.get(observation.memory_session_id), productsFromObservation(observation));
   // A deliverables row names its conversation itself (platform + content session), so it needs no loaded session row.
   for (const row of records.productDeliverables ?? []) attach(row, productsFromDeliverable(row));
+  for (const record of records.sharedProducts ?? []) {
+    const session = sessionsByKey.get(record.conversationKey);
+    if (session) attach(session, record.products ?? []);
+  }
 
-  const sessionIdsByKey = new Map(), promptsBySession = new Map();
+  const sessionIdsByKey = new Map();
   for (const session of sessions.values()) {
     const key = conversationKey(session);
     if (key) sessionIdsByKey.set(key, [...(sessionIdsByKey.get(key) ?? []), session.id]);
   }
-  for (const prompt of prompts) {
-    if (!promptsBySession.has(prompt.session_db_id)) promptsBySession.set(prompt.session_db_id, []);
-    promptsBySession.get(prompt.session_db_id).push(prompt);
-  }
   for (const request of requests.values()) {
     const merged = mergeProducts([...(recordedProducts.get(request) ?? []), ...request.items.flatMap((item) => item.workProduct ?? [])]);
+    // Reviews cover recorded outputs too, including publications and saved
+    // copies that arrive without another work-state update. Hash before disk
+    // availability and copy coverage change which links the card displays.
+    // Local Git products have no remote URL. Match the JSON representation
+    // sent to the viewer, which omits those undefined optional properties.
+    // Version the empty set too: a check made before the first product arrives
+    // must not look like a pre-upgrade fingerprint eligible for adoption.
+    request.sourceProductHash = createHash('sha256').update(canonicalJson(JSON.parse(JSON.stringify(merged)))).digest('hex');
+    // Legacy checks did not record this hash. Carry one forward only when all
+    // current products have known source times that predate the check.
+    request.sourceProductRecordedAtEpoch = merged.every((product) => Number.isFinite(product.atEpoch) && product.atEpoch > 0)
+      ? merged.reduce((latest, product) => Math.max(latest, product.atEpoch), 0) : null;
     // A bucket copy that is on disk replaces the record that points at where the file was made (that place is often
     // deleted later), unless the file has been written since the copy: then the record is a newer version and stays.
-    const copies = merged.filter((product) => product.deliverable && product.sourcePath);
-    const covered = (product) => Boolean(product.path) && copies.some((copy) => copy.sourcePath === product.path && copyCoversSource(copy, product.path));
+    const copies = localFiles ? merged.filter((product) => product.deliverable && product.sourcePath) : [];
+    const coverage = new Map(copies.map(copy => [copy, copyCoversSource(copy, copy.sourcePath)]));
+    const covered = (product) => Boolean(product.path) && copies.some((copy) => copy.sourcePath === product.path && coverage.get(copy));
     request.workProduct = merged.filter((product) => !covered(product))
-      .map((product) => ({ ...product, fileUrl: fileUrl(product), available: product.path ? Boolean(servableFile(product)) : product.deliverable ? bucketFileAvailable(product) : true }));
+      .map((product) => {
+        const available = product.path ? localFiles && Boolean(servableFile(product)) : product.deliverable ? localFiles && bucketFileAvailable(product) : true;
+        if (product.path || product.bucketPath) onProductFile?.(product, available, coverage.get(product) ?? null);
+        return { ...product, fileUrl: localFiles ? fileUrl(product) : null, available };
+      });
     const relatedIds = new Set(request.conversationKeys.flatMap((key) => sessionIdsByKey.get(key) ?? []));
     const related = [...relatedIds].flatMap((id) => promptsBySession.get(id) ?? []);
     // A new ask is activity on its request, even before any agent records work.
     request.updatedAtEpoch = Math.max(request.updatedAtEpoch, request.original.atEpoch ?? 0, ...related.map((prompt) => prompt.created_at_epoch ?? 0));
     if (!request.agentIds.length) for (const agent of view.agents ?? []) if (relatedIds.has(agent.sessionId) && !request.agentIds.includes(agent.id)) request.agentIds.push(agent.id);
     request.scopeUpdates = related.filter((prompt) => !(request.original.source === 'user-prompt' && prompt.id === request.original.sourceId) && requestText(prompt.prompt_text) && (request.original.promptNumber == null || prompt.prompt_number >= request.original.promptNumber))
-      .sort((a, b) => (b.created_at_epoch ?? 0) - (a.created_at_epoch ?? 0) || b.prompt_number - a.prompt_number || b.id - a.id)
+      .sort((a, b) => {
+        const first = conversationKey(sessions.get(a.session_db_id)) ?? '';
+        const second = conversationKey(sessions.get(b.session_db_id)) ?? '';
+        return (b.created_at_epoch ?? 0) - (a.created_at_epoch ?? 0) || b.prompt_number - a.prompt_number
+          || (first < second ? 1 : first > second ? -1 : 0) || b.id - a.id;
+      })
       .slice(0, 6).reverse().map((prompt) => ({ text: requestText(prompt.prompt_text, 500), sourceId: prompt.id, url: `/api/work-view/evidence/prompt/${prompt.id}`, promptNumber: prompt.prompt_number, atEpoch: prompt.created_at_epoch ?? null }));
     const streams = new Map();
     for (const item of request.items) {
@@ -298,7 +373,12 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
     // The conversation's own agent leads; a subagent it launched only helps.
     request.agentIds.sort((a, b) => Number(subagentIds.has(a)) - Number(subagentIds.has(b)));
     for (const stream of request.workstreams) stream.activity = activityFor(stream.items, request.id, 20);
-    request.activity = activityFor(request.items, request.id, 40);
+    // Its newest records only, a bound on its share of the snapshot and its detail (request-limits.mjs, which gives the
+    // measurement and how My Work says the cap was reached).
+    request.activity = activityFor(request.items, request.id, REQUEST_RECORD_LIMIT);
+    // Counted over the same rows the drawer lists, so the card's count is the number of images the drawer can show.
+    const media = requestMediaSummary(request.activity);
+    if (media) request.media = media;
     const metadata = (key) => request.items.map((item) => ({ item, record: item[key] })).filter(({ record }) => record).sort((a, b) => (b.record.atEpoch ?? 0) - (a.record.atEpoch ?? 0));
     const lifecycleRecords = request.items.flatMap((item) => [
       ...(typeof item.requestStatus === 'string' && item.requestStatus.trim() ? [{ status: item.requestStatus.trim(), explicit: true, field: 'request_status', sourceId: item.id, url: item.url, atEpoch: item.requestStatusSource?.atEpoch ?? item.lastUpdateEpoch ?? null, sourceOrder: item.requestStatusSource?.sourceOrder ?? null, sourceRef: item.requestStatusSource?.sourceRef ?? null }] : []),

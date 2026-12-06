@@ -14,8 +14,18 @@
 import { logger } from '../../utils/logger.js';
 import type { PaidSendBudget } from './paid-send-budget.js';
 import { resolveLlmTimeoutMs } from './retry.js';
+import type { OpenAICompatReasoningOff } from '../../shared/openai-compat-presets.js';
+import { OPENAI_COMPAT_REASONING_EFFORTS, parseOpenAICompatReasoningEffort, type OpenAICompatReasoningEffort } from '../../ui/provider-options.js';
 
 export const REASONING_DISABLED: { enabled: false } = { enabled: false };
+
+export type CompatReasoningBody = { reasoning: typeof REASONING_DISABLED } | { reasoning_effort: OpenAICompatReasoningEffort };
+
+/** An explicit effort selects the top-level wire field, including on custom endpoints. */
+export function openAICompatReasoningBody(mode: OpenAICompatReasoningOff | undefined, effort?: OpenAICompatReasoningEffort): CompatReasoningBody {
+  if (effort) return { reasoning_effort: effort };
+  return mode === 'effort-none' ? { reasoning_effort: 'none' } : { reasoning: REASONING_DISABLED };
+}
 
 /**
  * Reasoning's own token budget per CLAUDE_MEM_OPENROUTER_REASONING_EFFORT
@@ -72,6 +82,24 @@ export function resolveOpenAICompatReasoning(raw: unknown): 'off' | 'on' {
   return 'off';
 }
 
+let lastWarnedCompatReasoningEffort: string | null = null;
+
+/**
+ * CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT for a request. Empty means no
+ * override. An unrecognized value warns once and is not sent, so a typo shows
+ * in the log instead of silently keeping the preset's behavior.
+ */
+export function resolveOpenAICompatReasoningEffort(raw: unknown): OpenAICompatReasoningEffort | undefined {
+  const parsed = parseOpenAICompatReasoningEffort(raw);
+  if (parsed) return parsed;
+  const text = typeof raw === 'string' ? raw.trim() : raw == null ? '' : String(raw);
+  if (text && lastWarnedCompatReasoningEffort !== text) {
+    lastWarnedCompatReasoningEffort = text;
+    logger.warn('SDK', `Ignoring CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT "${text}": use one of ${OPENAI_COMPAT_REASONING_EFFORTS.join(', ')}, or leave it empty`);
+  }
+  return undefined;
+}
+
 /** Empty (or whitespace) assistant text cut off by the output cap. "stop" is not this. */
 export function isLengthTruncatedEmptyReply(content: string | null | undefined, finishReason: string | undefined): boolean {
   if (typeof content === 'string') {
@@ -85,6 +113,7 @@ export function isLengthTruncatedEmptyReply(content: string | null | undefined, 
 
 /** The request already asked the model not to reason (OpenRouter's enabled:false, or effort "none"). */
 export function requestDisablesReasoning(body: Record<string, unknown>): boolean {
+  if (body.reasoning_effort === 'none') return true;
   const reasoning = body.reasoning;
   if (!reasoning || typeof reasoning !== 'object' || Array.isArray(reasoning)) return false;
   const record = reasoning as { enabled?: unknown; effort?: unknown };
@@ -99,14 +128,20 @@ export function reasoningTokenCount(usage: { completion_tokens_details?: { reaso
 
 const endpointsThatRejectReasoningField = new Set<string>();
 
-export function endpointRejectsReasoningField(url: string): boolean {
-  return endpointsThatRejectReasoningField.has(url);
+// A server may support reasoning_effort even after rejecting the nested reasoning field.
+function reasoningFieldKey(url: string, body?: CompatReasoningBody): string {
+  return (body && 'reasoning_effort' in body ? 'reasoning_effort:' : 'reasoning:') + url;
 }
 
-/** Remember a URL whose schema rejects `reasoning`. True the first time. */
-export function rememberEndpointRejectsReasoningField(url: string): boolean {
-  if (endpointsThatRejectReasoningField.has(url)) return false;
-  endpointsThatRejectReasoningField.add(url);
+export function endpointRejectsReasoningField(url: string, body?: CompatReasoningBody): boolean {
+  return endpointsThatRejectReasoningField.has(reasoningFieldKey(url, body));
+}
+
+/** Remember a URL and wire field its schema rejects. True the first time. */
+export function rememberEndpointRejectsReasoningField(url: string, body?: CompatReasoningBody): boolean {
+  const key = reasoningFieldKey(url, body);
+  if (endpointsThatRejectReasoningField.has(key)) return false;
+  endpointsThatRejectReasoningField.add(key);
   return true;
 }
 
@@ -129,7 +164,9 @@ function isMandatoryReasoningRejection(lower: string): boolean {
  * Only that shape is stripped and retried. "unsupported", "invalid
  * parameter", and "requires reasoning" are value or policy refusals: a model
  * that will not disable reasoning must not have the field forgotten for
- * every later request to that URL.
+ * every later request to that URL. "cannot be represented" (OpenCode Go's
+ * openai-responses wording, #4581's endpoint) is a schema rejection: the
+ * field has no wire representation at all, so stripping it is correct.
  */
 export function isUnknownReasoningParameter(text: string): boolean {
   const lower = text.toLowerCase();
@@ -137,7 +174,20 @@ export function isUnknownReasoningParameter(text: string): boolean {
   if (isMandatoryReasoningRejection(lower)) return false;
   // "unsupported parameter" is OpenAI's unknown-field wording. A bare
   // "unsupported" is not: "unsupported reasoning effort" is a value refusal.
-  return /unknown (?:parameter|field|argument)|unrecognized (?:parameter|field|argument)|unexpected (?:parameter|field|argument)|unsupported parameter|extra fields?|additional propert|not permitted/.test(lower);
+  return /unknown (?:parameter|field|argument)|unrecognized (?:parameter|field|argument)|unexpected (?:parameter|field|argument)|unsupported parameter|extra fields?|additional propert|not permitted|cannot be represented/.test(lower);
+}
+
+/**
+ * OpenRouter's 400 when the endpoint refuses `reasoning.enabled: false`:
+ * "Reasoning is mandatory for this endpoint and cannot be disabled."
+ * The request is resent once without the field (#5265). This is not an
+ * unknown-field 400, which {@link isUnknownReasoningParameter} matches, and
+ * it is not remembered against the URL: a router picks a different model
+ * next time.
+ */
+export function isReasoningDisabledRejection(text: string): boolean {
+  const lower = text.toLowerCase();
+  return lower.includes('reasoning') && isMandatoryReasoningRejection(lower);
 }
 
 export function reasoningBudgetRetryMessage(label: string): string {

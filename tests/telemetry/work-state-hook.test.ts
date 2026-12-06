@@ -1,14 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { spoolWorkStateInstruction, spoolWorkStateMcpResult, workStateModelText } from '../../src/cli/work-state-telemetry';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { spoolWorkStateMcpInstruction, spoolWorkStateMcpResult } from '../../src/cli/work-state-telemetry';
 import { settleHookSpoolNudges } from '../../src/cli/spool-hook-event';
-import { WORK_STATE_RULE } from '../../src/services/context/sections/WorkStateRenderer';
 import { useTempHookSpoolDataDir, spooledEntries } from '../helpers/temp-hook-spool';
 import { workStateOutcome } from '../../src/shared/work-state-telemetry';
 import { observationHandler } from '../../src/cli/handlers/observation';
-import { getEventHandler } from '../../src/cli/handlers/index';
-import { hookCommand } from '../../src/cli/hook-command';
-import { installFakeStdin, restoreStdin } from '../fake-stdin';
-import { HookStdoutError } from '../../src/shared/hook-io';
 import { sessionInitHandler, setSessionInitDependenciesForTesting } from '../../src/cli/handlers/session-init';
 
 let temporary: ReturnType<typeof useTempHookSpoolDataDir>;
@@ -55,94 +50,34 @@ describe('work-state hook receipts', () => {
     } finally { setSessionInitDependenciesForTesting(); }
   });
 
-  for (const platform of ['claude-code', 'codex', 'cursor']) {
-    it(`measures final ${platform} adapter output after stdout flush`, async () => {
-      const handler = spyOn(getEventHandler('context'), 'execute').mockResolvedValue({
-        workStateTelemetry: 'measure',
-        hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: WORK_STATE_RULE },
-      });
-      const original = process.stdout.write;
-      const chunks: string[] = [];
-      process.stdout.write = ((chunk: string, done: () => void) => {
-        expect(spooledEntries('work_state_telemetry')).toHaveLength(0);
-        chunks.push(String(chunk));
-        done();
-        return true;
-      }) as typeof process.stdout.write;
-      installFakeStdin(JSON.stringify({ session_id: 'real-hook', conversation_id: 'real-hook', cwd: temporary.dataDir }));
-      try {
-        await hookCommand(platform, 'context', { skipExit: true });
-        expect(chunks.join('')).not.toContain('workStateTelemetry');
-        const [receipt] = spooledEntries('work_state_telemetry');
-        expect(receipt.payload.state).toBe(platform === 'cursor' ? 'missing' : 'returned');
-      } finally {
-        handler.mockRestore();
-        process.stdout.write = original;
-        restoreStdin();
-      }
-    });
-  }
-
-  it('does not record an instruction handoff when stdout fails with EPIPE', async () => {
-    const handler = spyOn(getEventHandler('context'), 'execute').mockResolvedValue({
-      workStateTelemetry: 'measure',
-      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: WORK_STATE_RULE },
-    });
-    const original = process.stdout.write;
-    process.stdout.write = ((_chunk: string, done: (error?: Error) => void) => {
-      done(Object.assign(new Error('closed pipe'), { code: 'EPIPE' }));
-      return false;
-    }) as typeof process.stdout.write;
-    installFakeStdin(JSON.stringify({ session_id: 'pipe-failed', cwd: temporary.dataDir }));
-    try {
-      await expect(hookCommand('codex', 'context', { skipExit: true })).rejects.toBeInstanceOf(HookStdoutError);
-      expect(spooledEntries('work_state_telemetry')).toHaveLength(0);
-    } finally {
-      handler.mockRestore();
-      process.stdout.write = original;
-      restoreStdin();
+  it('counts the MCP server handing off its instructions, with or without the work-state rule', async () => {
+    spoolWorkStateMcpInstruction(true);
+    spoolWorkStateMcpInstruction(false);
+    const entries = (await spooledEntries('work_state_telemetry'));
+    expect(entries.map(e => e.payload.state).sort()).toEqual(['disabled', 'returned']);
+    for (const entry of entries) {
+      // An MCP process cannot tell which host session it serves.
+      expect(entry.payload).toMatchObject({ kind: 'instruction', platformSource: 'unknown' });
+      expect(entry.payload.agentRole).toBeUndefined();
     }
   });
 
-  it('ignores human hints while recognizing raw and Antigravity model context', () => {
-    expect(workStateModelText({ systemMessage: WORK_STATE_RULE })).toBe('');
-    expect(workStateModelText(WORK_STATE_RULE)).toBe(WORK_STATE_RULE);
-    expect(workStateModelText({ injectSteps: [{ ephemeralMessage: WORK_STATE_RULE }] })).toBe(WORK_STATE_RULE);
-  });
-
-  it('counts a complete returned block, including a cache-shaped return, but not a partial rule', () => {
-    spoolWorkStateInstruction(input, WORK_STATE_RULE + '\n\nStill open:\nprivate task');
-    spoolWorkStateInstruction(input, WORK_STATE_RULE.slice(0, -10));
-    const entries = spooledEntries('work_state_telemetry');
-    expect(entries.map(e => e.payload.state).sort()).toEqual(['missing', 'returned']);
-    expect(JSON.stringify(entries)).not.toContain('private task');
-    expect(entries[0].payload.agentRole).toBe('unknown');
-  });
-
-  it('keeps disabled, excluded and unknown context distinct', () => {
-    process.env.CLAUDE_MEM_WORK_STATE_ENABLED = 'false';
-    spoolWorkStateInstruction(input, '');
-    spoolWorkStateInstruction(input, '', 'excluded');
-    spoolWorkStateInstruction(input, '', 'unknown');
-    expect(spooledEntries('work_state_telemetry').map(e => e.payload.state).sort()).toEqual(['disabled', 'excluded', 'unknown']);
-  });
-
-  it('preserves unknown MCP attribution and spools pre-worker failures', () => {
+  it('preserves unknown MCP attribution and spools pre-worker failures', async () => {
     spoolWorkStateMcpResult('work_state_write', { isError: true, content: [{ type: 'text', text: 'Service initializing' }] });
-    const [entry] = spooledEntries('work_state_telemetry');
+    const [entry] = (await spooledEntries('work_state_telemetry'));
     expect(entry.payload).toMatchObject({ kind: 'mcp', platformSource: 'unknown', outcome: 'error', tool: 'write' });
   });
 
-  it('does not spool after telemetry opt-out', () => {
+  it('does not spool after telemetry opt-out', async () => {
     process.env.DO_NOT_TRACK = '1';
-    spoolWorkStateInstruction(input, WORK_STATE_RULE);
+    spoolWorkStateMcpInstruction(true);
     spoolWorkStateMcpResult('work_state_write', { isError: true });
-    expect(spooledEntries()).toHaveLength(0);
+    expect(await spooledEntries()).toHaveLength(0);
   });
 
   it('preserves missing host attribution before legacy observation normalization', async () => {
     await observationHandler.execute({ ...input, platform: undefined, toolName: 'TodoWrite', toolUseId: 'native-id', toolResponse: {} });
-    const [entry] = spooledEntries('observation');
+    const [entry] = (await spooledEntries('observation'));
     expect(entry.payload).toMatchObject({ platformSource: 'claude', telemetryPlatformSource: 'unknown' });
   });
 

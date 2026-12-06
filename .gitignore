@@ -1,6 +1,51 @@
-# Dependencies
-node_modules/
+datasets/
+node_modules
+dist/
+/dsh/lib/
+**/_tree-sitter/
+*.log
+.DS_Store
+.env
+.env.local
+*.tmp
+*.temp
+.install-version
+.claude/settings.local.json
+.claude/agents/
+.claude/skills/*
+!.claude/skills/community-sweep/
+.claude/plans/
+.claude/worktrees/
+plugin/data/
+plugin/data.backup/
+# Staged per run by scripts/eval-read-gate.ts from tests/evals/read-gate (tracked).
+plugin/evals-read-gate/
 package-lock.json
+bun.lock
+!plugin/bun.lock
+!services/sync-hub/bun.lock
+!services/sync-api/bun.lock
+!src/ui/my-work/package-lock.json
+!integrations/imessage-mac/observer/package-lock.json
+private/
+Auto Run Docs/
+
+src/ui/viewer.html
+
+.mcp.json
+# the cmem-pro plugin ships its connector reference (a URL, no credentials)
+!cowork/.mcp.json
+.cursor/
+
+.idea/
+
+.claude-octopus/
+.claude/session-intent.md
+.claude/session-plan.md
+.claude/scheduled_tasks.lock
+.octo/
+
+plugin/.cli-installed
 
 # Build artifacts
 /dist/
@@ -51,6 +96,15 @@ ehthumbs.db
 # Docker install-test directory (contains git clones during tests)
 docker/install-test
 
+# Plans stay local; this repo is public
+/plans/
+
+# Context files claude-mem writes into a workspace (Warp, Windsurf, Antigravity, Copilot)
+/WARP.md
+/.windsurf/
+/.agent/
+/.github/copilot-instructions.md
+
 # Local session report artifacts (not part of distribution)
 reports/
 .roo/
@@ -65,4 +119,3 @@ tests/**/.generated/
 # Agent IDE skills cache
 .agents/skills/
 skills-lock.json
-

@@ -10,6 +10,7 @@ import { AppError } from '../../../server/ErrorHandler.js';
 import { resolveDateBound } from '../../../../shared/date-bounds.js';
 import { scopedProjects } from '../../../sqlite/project-read-keys.js';
 import { validateBody } from '../middleware/validateBody.js';
+import { isForeignBrowserRead } from './SettingsRoutes.js';
 import { logger } from '../../../../utils/logger.js';
 import { groupByDate } from '../../../../shared/timeline-formatting.js';
 import {
@@ -18,6 +19,8 @@ import {
   renderSemanticContext,
 } from '../../../../shared/semantic-context.js';
 import { countObservationsByProjects } from '../../../context/ObservationCompiler.js';
+import { filterToActiveModeIds } from '../../../context/ContextConfigLoader.js';
+import { ModeManager } from '../../../domain/ModeManager.js';
 import { observerHealthWarning, withObserverHealthWarning } from '../../../context/ContextBuilder.js';
 import type { ContextInjectStats } from '../../../context/ContextBuilder.js';
 import {
@@ -27,7 +30,7 @@ import {
   type ContextCacheKeys,
 } from '../../../../shared/context-cache.js';
 import type { ContextCacheService, ContextVariantRender } from '../../ContextCacheService.js';
-import type { ContextReadWorkerClient } from '../../../context/ContextReadWorkerClient.js';
+import { ContextReadTimeoutError, type ContextReadWorkerClient } from '../../../context/ContextReadWorkerClient.js';
 import type { WorkStateEntry } from '../../../sqlite/work-state.js';
 
 interface ContextInjectRender {
@@ -55,6 +58,7 @@ import {
 import { getDirtyFilesBuffer } from '../../../code-graph/DirtyFilesBuffer.js';
 import { isWorkStateEnabled } from '../../../../shared/work-state-setting.js';
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
+import { RUNTIME_SKILLS } from '../../../../shared/runtime-skills.js';
 import { getViewerBaseUrl } from '../../../../shared/worker-utils.js';
 import { USER_SETTINGS_PATH } from '../../../../shared/paths.js';
 import { currentUserSettingsSaveCount } from '../../../../shared/context-invalidation.js';
@@ -64,11 +68,13 @@ import type { ObservationSearchResult, SessionSummarySearchResult } from '../../
 import { captureEvent } from '../../../telemetry/telemetry.js';
 import { telemetryBuffer } from '../../../telemetry/buffer.js';
 import { proTrialLine } from '../../../../shared/pro-promo.js';
+import { CONTEXT_OUTPUT_LIMIT } from '../../../context/ContextBudget.js';
 import { teamBriefReserveChars } from '../../../../shared/teambrain.js';
 import { ProgressiveMemorySearch } from '../../ProgressiveMemorySearch.js';
 import { progressiveSearchToolResult, progressiveSearchToolError, type ProgressiveSearchInput } from '../../../../shared/progressive-search.js';
+import { parseProjectList } from '../../../../shared/project-list.js';
 
-const ONBOARDING_EXPLAINER_PATH: string = path.resolve(__dirname, '../skills/how-it-works/onboarding-explainer.md');
+const ONBOARDING_EXPLAINER_PATH: string = path.resolve(__dirname, '../skills', RUNTIME_SKILLS.howItWorks, 'onboarding-explainer.md');
 
 // Read on first request, not at import. Hook processes share this module but
 // never serve the onboarding explainer, so caching at import made every hook
@@ -108,14 +114,13 @@ const SETTINGS_CACHE_TTL_MS = 5000;
 
 const WELCOME_HINT_TEMPLATE = `# mempilot status
 
-This project has no memory yet. The current session will seed it; subsequent sessions will receive auto-injected context for relevant past work.
+This project has no memory yet. This session will seed it.
 
 Memory injection starts on your second session in a project.
 
 \`/learn-codebase\` is available if the user wants to front-load the entire repo into memory in a single pass (~5 minutes on a typical repo, optional). Otherwise memory builds passively as work happens.
 
-Live activity: {viewer_url}
-{pro_trial_line}
+Live activity: {viewer_url}{pro_trial_line}
 How it works: \`/how-it-works\`
 
 This message disappears once the first observation lands.
@@ -343,8 +348,9 @@ export class SearchRoutes extends BaseRouteHandler {
       }))
     ];
 
-    combined.sort((a, b) => b.epoch - a.epoch);
-    const resultsByDate = groupByDate(combined, item => item.created_at, { order: 'desc' });
+    const order = query.orderBy === 'date_asc' ? 'asc' : 'desc';
+    combined.sort((a, b) => order === 'asc' ? a.epoch - b.epoch : b.epoch - a.epoch);
+    const resultsByDate = groupByDate(combined, item => item.created_at, { order });
 
     const lines: string[] = [];
     lines.push(`Found ${totalResults} result(s) for file "${filePath}"`);
@@ -405,8 +411,35 @@ export class SearchRoutes extends BaseRouteHandler {
     res.send(contextText);
   });
 
+  /**
+   * The reader deadline (#5374) is expected on a slow database, and the client
+   * already opened a new reader: answer 500 with a warning, not an
+   * error-tracking exception. Returns false for any other error.
+   */
+  private answerContextReadTimeout(res: Response, error: unknown, context: Record<string, unknown>): boolean {
+    if (!(error instanceof ContextReadTimeoutError)) return false;
+    const { method, queuedMs, runningMs } = error;
+    logger.warn('HTTP', 'Context injection failed: a context read ran past the deadline',
+      { ...context, method, queuedMs, runningMs }, error);
+    res.status(500).json({ error: error.message });
+    return true;
+  }
+
   private handleContextInject = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
-    let projectsParam = (req.query.projects as string) || (req.query.project as string);
+    // `cwd` below is resolved through getProjectContext, which runs `git` in it
+    // (findGitRepoRoot), so another browser page must not choose it, even with
+    // a no-cors fetch that sends no Origin. Hooks, the CLI and the MCP tool
+    // send no browser headers and keep working.
+    if (isForeignBrowserRead(req)) {
+      res.status(403).json({
+        error: 'Forbidden',
+        message: 'Context injection from another browser page is not allowed.',
+      });
+      return;
+    }
+    // The singular parameter names one exact key, even when it contains a comma.
+    // Repeated `project=` values arrive as an array; each one is an exact key.
+    let projectsParam: unknown = req.query.projects || (req.query.project ? [req.query.project].flat() : undefined);
     const hostCwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
     // "Include last message" picks the prior session's reply by excluding the
     // session that asks, so only then is its id used, and that answer stays live.
@@ -426,13 +459,23 @@ export class SearchRoutes extends BaseRouteHandler {
     // A host that cannot run the project resolver itself (the OMP hook) sends
     // its cwd instead: read the keys the CLI context hook sends for that checkout.
     if (!projectsParam && hostCwd.trim()) {
-      const resolvedProjects = this.contextReader
-        ? await this.contextReader.projectsForCwd(hostCwd)
-        : getProjectContext(hostCwd).allProjects;
-      projectsParam = resolvedProjects.join(',');
+      let resolvedProjects: string[];
+      try {
+        resolvedProjects = this.contextReader
+          ? await this.contextReader.projectsForCwd(hostCwd)
+          : getProjectContext(hostCwd).allProjects;
+      } catch (error) {
+        if (this.answerContextReadTimeout(res, error, {})) return;
+        throw error;
+      }
+      projectsParam = resolvedProjects.length > 0 ? resolvedProjects : undefined;
     }
     const forHuman = req.query.colors === 'true';
     const full = req.query.full === 'true';
+    // Per-session hook notices are not part of the reusable cached body.
+    const rawReserve = Number(req.query.reserveChars ?? 0);
+    const reserveChars = Number.isFinite(rawReserve)
+      ? Math.min(CONTEXT_OUTPUT_LIMIT, Math.max(0, Math.floor(rawReserve))) : 0;
     const platformSource = this.getOptionalPlatformSourceFromRequest(req);
 
     if (!projectsParam) {
@@ -440,7 +483,7 @@ export class SearchRoutes extends BaseRouteHandler {
       return;
     }
 
-    const projects = projectsParam.split(',').map(p => p.trim()).filter(Boolean);
+    const projects = parseProjectList(projectsParam);
 
     if (projects.length === 0) {
       this.badRequest(res, 'At least one project is required');
@@ -461,7 +504,7 @@ export class SearchRoutes extends BaseRouteHandler {
     const renderSequenceAtStart = this.contextCache?.beginRenderSequence?.();
     let rendered: ContextInjectRender;
     try {
-      rendered = await this.renderContextInjectBody({ projects, platformSource, forHuman, full, cwd: hostCwd || undefined, sessionId: hostSessionId, includePriorMessage: showLastMessage });
+      rendered = await this.renderContextInjectBody({ projects, platformSource, forHuman, full, cwd: hostCwd || undefined, sessionId: hostSessionId, includePriorMessage: showLastMessage, reserveChars });
     } catch (error) {
       const normalizedError = error instanceof Error ? error : new Error(String(error));
       // context_injected is HOOK-level (no sessionDbId in scope) → null key,
@@ -470,6 +513,7 @@ export class SearchRoutes extends BaseRouteHandler {
         outcome: 'error',
         duration_ms: Date.now() - injectStartedAt,
       });
+      if (this.answerContextReadTimeout(res, normalizedError, { projects, platformSource, full })) return;
       logger.error('HTTP', 'Context injection failed', { projects, platformSource, full }, normalizedError);
       throw error;
     }
@@ -494,11 +538,13 @@ export class SearchRoutes extends BaseRouteHandler {
     // from here on. `full` is a one-off human request and is never cached. An
     // answer with the prior reply is not persisted either, since the reply was
     // chosen for this session: its variant is warmed instead, without a reply.
+    // A per-session notice reserve must not replace the normal cache variant,
+    // but still learns and warms that variant for later offline sessions.
     const respondedAtEpochMs = Date.now();
     if (!full && this.contextCache) {
       try {
         const keys = contextCacheKeys(projects, platformSource, forHuman, hostCwd || undefined);
-        if (showLastMessage) {
+        if (showLastMessage || reserveChars > 0) {
           await this.contextCache.warmVariant(keys, rendered.readKeys);
         } else {
           await this.contextCache.recordLiveRender(
@@ -556,17 +602,19 @@ export class SearchRoutes extends BaseRouteHandler {
     sessionId?: string;
     /** "Include last message" for this render; false for any block that may be cached. */
     includePriorMessage: boolean;
+    reserveChars?: number;
   }): Promise<ContextInjectRender> {
     const { projects, platformSource, forHuman, full } = request;
     // Health banners change with time, and a prior reply is chosen for the
     // session that asked: a block that may carry either is served live only.
     const cacheable = !request.includePriorMessage && observerHealthWarning(false) === '';
 
-    // The agent's open to-do lists and working state lead every answer this
-    // route gives a session, the welcome hint included; memory is fitted to
-    // what that leaves of the 10K delivery limit. The terminal preview is for
-    // the human and goes without it, and so does a session whose host turned
-    // work state off (CLAUDE_MEM_WORK_STATE_ENABLED=false, #4606).
+    // The agent's open to-do lists and working state go in every answer this
+    // route gives a session, the welcome hint included: in the memory block
+    // under its header and above the timeline, measured with it, and ahead of
+    // the welcome hint. The terminal preview is for the human and goes without
+    // them, and so does a session whose host turned work state off
+    // (CLAUDE_MEM_WORK_STATE_ENABLED=false, #4606).
     const settings = this.getCachedSettings();
     const compactRaw = process.env.CLAUDE_MEM_CONTEXT_COMPACT ?? settings.CLAUDE_MEM_CONTEXT_COMPACT;
     const compact = !full && String(compactRaw ?? 'true').toLowerCase() !== 'false';
@@ -624,9 +672,10 @@ export class SearchRoutes extends BaseRouteHandler {
       if (!await this.projectsHaveObservations(sessionStore, projects, platformSource)) {
         const port = process.env.CLAUDE_MEM_WORKER_PORT ?? settings.CLAUDE_MEM_WORKER_PORT;
         const viewerUrl = getViewerBaseUrl(port);
+        const promo = proTrialLine('welcome-hint', process.env.CLAUDE_MEM_PRO_PLAN ?? settings.CLAUDE_MEM_PRO_PLAN);
         const hintBody = WELCOME_HINT_TEMPLATE
           .replace('{viewer_url}', viewerUrl)
-          .replace('{pro_trial_line}', proTrialLine('welcome-hint'));
+          .replace('{pro_trial_line}', promo ? `\n${promo}` : '');
         // A project with zero observations is exactly where a failing observer
         // hides: without this the health warning (applied inside
         // generateContextWithStats) never reached the user this early-return serves.
@@ -651,20 +700,18 @@ export class SearchRoutes extends BaseRouteHandler {
       compact,
       ...(currentBranch ? { currentBranch } : {}),
       ...(distilledObservationIds.length > 0 ? { distilledObservationIds } : {}),
-      // Beside the work-state section: room for what the hook appends after
-      // this body once the install is in a team (the TeamBrain brief). Env
-      // first, as the hook reads it.
-      reserveChars: (workStateSection ? workStateSection.length + 2 : 0)
+      workStateSection,
+      // Room for what the hook adds ahead of this body once the install is in
+      // a team (the TeamBrain brief) plus any briefing extensions appended below.
+      reserveChars: (request.reserveChars ?? 0)
         + (briefingSection ? briefingSection.length + 2 : 0)
         + teamBriefReserveChars({
           CLAUDE_MEM_TEAMBRAIN_URL: process.env.CLAUDE_MEM_TEAMBRAIN_URL ?? settings.CLAUDE_MEM_TEAMBRAIN_URL,
-          CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED: process.env.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED ?? settings.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED,
-          CLAUDE_MEM_CONTEXT_COMPACT: compact ? 'true' : 'false',
         }),
       timePlaceholders: true,
       includePriorMessage: request.includePriorMessage,
     }, forHuman, { execution: this.contextReader ? 'worker' : 'inline', reader: this.contextReader ?? undefined });
-    return { body: withWorkState(withBriefingExtensions(contextResult.text)), stats: contextResult.stats, cacheable, ...(contextResult.readKeys ? { readKeys: contextResult.readKeys } : {}) };
+    return { body: withBriefingExtensions(contextResult.text), stats: contextResult.stats, cacheable, ...(contextResult.readKeys ? { readKeys: contextResult.readKeys } : {}) };
   }
 
   private handleSemanticContext = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
@@ -695,17 +742,38 @@ export class SearchRoutes extends BaseRouteHandler {
       }
     }
 
-    let result: any;
+    const settings = this.getCachedSettings();
+    const maxPerSession = Number(process.env.CLAUDE_MEM_SEMANTIC_INJECT_MAX_PER_SESSION
+      ?? settings.CLAUDE_MEM_SEMANTIC_INJECT_MAX_PER_SESSION);
+    const useSessionCap = Number.isSafeInteger(maxPerSession) && maxPerSession > 0;
+    const searchLimit = useSessionCap ? Math.min(limit * 3, SEMANTIC_CONTEXT_MAX_LIMIT) : limit;
+    const modeFilter = (
+      key: 'CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_TYPES' | 'CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_CONCEPTS',
+      kind: 'observation_types' | 'observation_concepts',
+    ): string[] | undefined => {
+      const raw = process.env[key] ?? settings[key];
+      if (!raw?.split(',').some(value => value.trim())) return undefined;
+      const modeIds = ModeManager.getInstance().getActiveMode()[kind].map(value => value.id);
+      return [...filterToActiveModeIds(key, raw, modeIds)];
+    };
+    const observationTypes = modeFilter('CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_TYPES', 'observation_types');
+    const observationConcepts = modeFilter('CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_CONCEPTS', 'observation_concepts');
+
+    let result: { observations?: ObservationSearchResult[] } | undefined;
     try {
+      // Nobody asked for these rows, so an old match stays out of the prompt:
+      // both legs keep the recency window (#6539).
       result = await this.searchManager.search({
         query,
         type: 'observations',
         project,
         ...(projects.length > 0 ? { projects } : {}),
-        limit: String(limit),
+        ...(observationTypes ? { obs_type: observationTypes } : {}),
+        ...(observationConcepts ? { concepts: observationConcepts } : {}),
+        limit: String(searchLimit),
         format: 'json',
         ...(platformSource ? { platformSource } : {}),
-      });
+      }, undefined, { recencyWindow: true });
     } catch (error) {
       const normalizedError = error instanceof Error ? error : new Error(String(error));
       logger.error('HTTP', 'Semantic context query failed', { query, project, platformSource }, normalizedError);
@@ -713,34 +781,45 @@ export class SearchRoutes extends BaseRouteHandler {
       return;
     }
 
-    const observations = result?.observations || [];
+    let observations = result?.observations || [];
     if (!observations.length) {
       res.json({ context: '', count: 0 });
       return;
     }
 
+    if (useSessionCap) {
+      const matchesBySession = new Map<string, number>();
+      observations = observations.filter(({ memory_session_id }) => {
+        const matches = matchesBySession.get(memory_session_id) ?? 0;
+        if (matches >= maxPerSession) return false;
+        matchesBySession.set(memory_session_id, matches + 1);
+        return true;
+      });
+    }
+    const matches = observations.slice(0, limit);
+    const count = useSessionCap ? matches.length : observations.length;
     const format = SearchRoutes.firstString(req.body?.format) ?? SearchRoutes.firstString(req.query.format);
     if (format === 'index') {
       // Progressive disclosure: one line per match, expanded on demand. Costs a
       // fraction of a narrative per match, but a match only becomes content if
       // the model calls get_observations, which is why narrative is the default.
       const lines: string[] = ['## Relevant Past Work (semantic match)\n'];
-      for (const obs of observations.slice(0, limit)) {
+      for (const obs of matches) {
         const date = obs.created_at?.slice(0, 10) || '';
         lines.push(`- #${obs.id} ${obs.title || 'Observation'}${obs.subtitle ? ` — ${obs.subtitle}` : ''} (${date})`);
       }
       lines.push('', 'Call get_observations with the ids above to read the full details of any that bear on this prompt.');
-      res.json({ context: lines.join('\n'), count: observations.length });
+      res.json({ context: lines.join('\n'), count });
       return;
     }
 
-    const context = renderSemanticContext(observations.slice(0, limit).map((obs: any) => ({
+    const context = renderSemanticContext(matches.map(obs => ({
       title: obs.title,
       narrative: obs.narrative,
       date: obs.created_at?.slice(0, 10) || '',
     })));
 
-    res.json({ context, count: observations.length });
+    res.json({ context, count });
   });
 
   /**
@@ -828,7 +907,7 @@ export class SearchRoutes extends BaseRouteHandler {
         'INVALID_PROJECTS'
       );
     }
-    return scopedProjects({ projects: entries.flatMap(entry => entry.split(',')) });
+    return scopedProjects({ projects: parseProjectList(value) });
   }
 
   private handleOnboardingExplainer = this.wrapHandler((_req: Request, res: Response): void => {

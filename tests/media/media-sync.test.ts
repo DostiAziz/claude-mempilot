@@ -137,7 +137,7 @@ type Device = ReturnType<typeof makeDevice>;
 let clock = 1_800_000_000_000;
 function mediaCloud(device: Device, pro: ReturnType<typeof makeFakePro>, uploadsEnabled = true) {
   const client = new MediaCloudClient({ baseUrl: PRO, token: TOKEN, fetchImpl: pro.impl });
-  return new MediaCloudSync(device.db, device.media, client, { uploadsEnabled, now: () => clock });
+  return new MediaCloudSync(device.db, device.media, client, { uploadsEnabled: () => uploadsEnabled, now: () => clock });
 }
 
 async function captureImage(device: Device, toolUseId: string, bytes = png, extra: Record<string, unknown> = {}): Promise<{ ref: MediaAttachmentRef; eventKey: string; sessionDbId: number }> {
@@ -163,7 +163,7 @@ function storeLinkedObservation(device: Device, capture: { ref: MediaAttachmentR
   const memorySessionId = (device.db.prepare('SELECT memory_session_id FROM sdk_sessions WHERE id=?').get(capture.sessionDbId) as { memory_session_id: string }).memory_session_id;
   const metadata = { cmem_media_v1: { version: 1, attachments: [{ ...capture.ref, inspection: 'inspected' }] }, other_namespace: { keep: [1, 'two'] } };
   const row = device.db.prepare(`INSERT INTO observations (memory_session_id, project, type, title, narrative, metadata, created_at, created_at_epoch)
-    VALUES (?, 'proj-media', 'discovery', ?, 'saw the image', ?, ?, 1800000000000) RETURNING id`).get(memorySessionId, title, JSON.stringify(metadata), ISO) as { id: number };
+    VALUES (?, 'proj-media', 'discovery', ?, 'saw the image', ?, ?, 1800000000000) RETURNING id`).all(memorySessionId, title, JSON.stringify(metadata), ISO)[0] as { id: number };
   device.media.linkObservation(row.id, capture.eventKey, [{ ...capture.ref, inspection: 'inspected' }]);
   return row.id;
 }
@@ -495,6 +495,31 @@ describe('media upload state is independent of text sync', () => {
     expect(hub.log).toHaveLength(1);
   });
 
+  // The "Keep images" switch saves settings.json while the worker runs; the
+  // uploader asks on every drain, so a flip takes effect without a restart.
+  it('follows the switch between drains of one running uploader', async () => {
+    const pro = makeFakePro();
+    const device = makeDevice('a');
+    const capture = await captureImage(device, 'switch');
+    storeLinkedObservation(device, capture);
+    let keepImages = false;
+    const client = new MediaCloudClient({ baseUrl: PRO, token: TOKEN, fetchImpl: pro.impl });
+    const sync = new MediaCloudSync(device.db, device.media, client, { uploadsEnabled: () => keepImages, now: () => clock });
+
+    expect((await sync.drain()).uploaded).toBe(0);
+    expect(pro.calls).toHaveLength(0);
+
+    keepImages = true;
+    expect((await sync.drain()).uploaded).toBe(1);
+    const callsAfterUpload = pro.calls.length;
+
+    const second = await captureImage(device, 'switch-off', otherPng);
+    storeLinkedObservation(device, second);
+    keepImages = false;
+    expect((await sync.drain()).uploaded).toBe(0);
+    expect(pro.calls).toHaveLength(callsAfterUpload);
+  });
+
   it('offline spool, backoff, reconnect and a lost acknowledgement reuse the stable attachment ID', async () => {
     const pro = makeFakePro();
     const device = makeDevice('a');
@@ -575,19 +600,38 @@ describe('media upload state is independent of text sync', () => {
     expect(pro.tombstones.has(doomed.ref.id)).toBe(true);
   });
 
-  it('auth refusal (402) backs off without consuming a budget', async () => {
+  it('a subscription refusal pauses every pending image instead of resending each one', async () => {
     const pro = makeFakePro();
     const device = makeDevice('a');
-    const capture = await captureImage(device, 'lapsed');
+    const first = await captureImage(device, 'lapsed');
+    const second = await captureImage(device, 'lapsed-2', otherPng);
     const sync = mediaCloud(device, pro);
-    for (let attempt = 0; attempt < 12; attempt++) {
-      pro.state.failNextUploadStatus = { status: 402, error: 'subscription_inactive' };
-      await sync.drain();
-      clock += 60 * 60 * 1000;
-    }
-    expect(device.db.prepare('SELECT upload_state, upload_attempts FROM media_attachments WHERE id=?').get(capture.ref.id)).toEqual({ upload_state: 'pending', upload_attempts: 12 });
+    pro.state.failNextUploadStatus = { status: 402, error: 'subscription_inactive' };
     await sync.drain();
+    expect(pro.uploads()).toHaveLength(1);
+    const row = (id: string) => device.db.prepare('SELECT upload_state, upload_error FROM media_attachments WHERE id=?').get(id) as { upload_state: string; upload_error: string | null };
+    expect(row(first.ref.id)).toMatchObject({ upload_state: 'pending', upload_error: 'retry_limit' });
+    expect(row(second.ref.id)).toMatchObject({ upload_state: 'pending', upload_error: 'retry_limit' });
+
+    clock += 60 * 60 * 1000;
+    await sync.drain();
+    expect(pro.uploads()).toHaveLength(1);
+
+    clock += 6 * 60 * 60 * 1000;
+    await sync.drain();
+    expect(pro.uploads()).toHaveLength(3);
+    expect(row(first.ref.id).upload_state).toBe('uploaded');
+    expect(row(second.ref.id).upload_state).toBe('uploaded');
+  });
+
+  it('puts back images an older worker parked after the server told it to stop', async () => {
+    const pro = makeFakePro();
+    const device = makeDevice('a');
+    const capture = await captureImage(device, 'parked');
+    device.db.prepare("UPDATE media_attachments SET upload_state='failed', upload_error='retry_limit' WHERE id=?").run(capture.ref.id);
+    await mediaCloud(device, pro).drain();
     expect(device.db.prepare('SELECT upload_state FROM media_attachments WHERE id=?').get(capture.ref.id)).toEqual({ upload_state: 'uploaded' });
+    expect(pro.uploads()).toHaveLength(1);
   });
 
   it('transient server failures retry; checksum mismatch and a cloud tombstone are final', async () => {
@@ -707,7 +751,7 @@ describe('deletion wins over uploads', () => {
     let requested!: () => void;
     const inFlight = new Promise<void>(resolve => { requested = resolve; });
     const client = { deleteAttachment: async () => { requested(); await gate; return { kind: 'ok' as const, value: null }; } } as unknown as MediaCloudClient;
-    const sync = new MediaCloudSync(device.db, device.media, client, { uploadsEnabled: true, now: () => clock });
+    const sync = new MediaCloudSync(device.db, device.media, client, { uploadsEnabled: () => true, now: () => clock });
     const draining = sync.drain();
     await inFlight;
     sync.stop();

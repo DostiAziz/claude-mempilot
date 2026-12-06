@@ -16,11 +16,30 @@ test('200 without a snapshot fails loudly instead of pretending the screen is cu
 })
 
 test('409 is a conflict and keeps the worker message', () => {
-  assert.deepEqual(readReviewResponse(409, { error: 'This request has not been reported complete.', snapshot: {} }), { kind: 'conflict', serverMessage: 'This request has not been reported complete.' })
+  assert.deepEqual(readReviewResponse(409, { error: 'This request has not been reported complete.', snapshot: {} }), { kind: 'conflict', serverMessage: 'This request has not been reported complete.', snapshot: {} })
+})
+
+test('a durable shared receipt preserves queued state without claiming replication is complete', () => {
+  const body = { humanRequests: [], source: { connected: true }, save: { scope: 'shared', state: 'queued' } }
+  assert.deepEqual(readReviewResponse(200, body), { kind: 'saved', snapshot: body, save: body.save })
+  const malformed = { ...body, save: { scope: 'shared', state: 'globally-current' } }
+  assert.deepEqual(readReviewResponse(200, malformed), { kind: 'saved', snapshot: malformed })
+})
+
+test('a committed shared save retains pending local materialization separately from sync', () => {
+  const body = { humanRequests: [], save: { scope: 'shared', state: 'queued', localMaterialization: 'pending' } }
+  assert.deepEqual(readReviewResponse(200, body), { kind: 'saved', snapshot: body, save: body.save })
 })
 
 test('503 shows the worker error text', () => {
   assert.deepEqual(readReviewResponse(503, { error: 'Local review storage is unavailable. Your source work is unchanged.' }), { kind: 'unavailable', serverMessage: 'Local review storage is unavailable. Your source work is unchanged.' })
+})
+
+// The drawer words each outcome itself (G17, fix round M1): with no reason from the worker there is nothing to fold under
+// Details, and no English is made up in its place.
+test('a 409 or a 503 without the worker\'s reason carries none', () => {
+  assert.deepEqual(readReviewResponse(409, {}), { kind: 'conflict', serverMessage: null })
+  assert.deepEqual(readReviewResponse(503, null), { kind: 'unavailable', serverMessage: null })
 })
 
 test('every other status throws with the status and the worker error, never silently', () => {

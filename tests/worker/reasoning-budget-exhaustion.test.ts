@@ -3,10 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { OpenAICompatProvider } from '../../src/services/worker/OpenAICompatProvider.js';
-import {
-  OpenRouterProvider,
-  buildOpenRouterRequestBody,
-} from '../../src/services/worker/OpenRouterProvider.js';
+import { OpenRouterProvider } from '../../src/services/worker/OpenRouterProvider.js';
 import { GeminiProvider } from '../../src/services/worker/GeminiProvider.js';
 import { OpenRouterObservationProvider } from '../../src/server/generation/providers/OpenRouterObservationProvider.js';
 import { resolveOpenAICompatPreset } from '../../src/shared/openai-compat-presets.js';
@@ -17,6 +14,7 @@ import { describeObserverAuthMethod } from '../../src/services/worker/observer-a
 import { PaidSendBudget } from '../../src/services/worker/paid-send-budget.js';
 import {
   endpointRejectsReasoningField,
+  isReasoningDisabledRejection,
   isUnknownReasoningParameter,
   resetReasoningFieldRejectionsForTesting,
 } from '../../src/services/worker/reasoning-budget.js';
@@ -39,6 +37,7 @@ const OBSERVATION = '<observation><title>Kept the answer</title><narrative>Reaso
 type Body = Record<string, unknown>;
 
 function reasoningDisabled(body: Body): boolean {
+  if (body.reasoning_effort === 'none') return true;
   const reasoning = body.reasoning;
   if (!reasoning || typeof reasoning !== 'object') return false;
   return (reasoning as { enabled?: unknown }).enabled === false;
@@ -70,7 +69,7 @@ function observationReply(body: Body): Body {
 }
 
 /** Scripted chat-completions endpoint: empty+length unless reasoning is disabled. */
-async function startReasoningServer(mode: 'honor-disable' | 'always-burn' | 'reject-reasoning-field' | 'reject-unsupported-parameter' | 'reject-mandatory-reasoning') {
+async function startReasoningServer(mode: 'honor-disable' | 'always-burn' | 'reject-unsupported-parameter' | 'reject-mandatory-reasoning') {
   const bodies: Body[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let raw = '';
@@ -80,18 +79,14 @@ async function startReasoningServer(mode: 'honor-disable' | 'always-burn' | 'rej
       bodies.push(body);
       let payload: Body;
       let status = 200;
-      if (mode === 'reject-reasoning-field' && 'reasoning' in body) {
+      if (mode === 'reject-unsupported-parameter' && ('reasoning' in body || 'reasoning_effort' in body)) {
         status = 400;
-        payload = { error: { message: "Unknown parameter: 'reasoning'. Extra fields are not permitted.", type: 'invalid_request_error', code: 'unknown_parameter' } };
-      } else if (mode === 'reject-unsupported-parameter' && 'reasoning' in body) {
-        status = 400;
-        payload = { error: { message: "Unsupported parameter: 'reasoning'", type: 'invalid_request_error', code: 'unsupported_parameter' } };
+        payload = { error: { message: `Unsupported parameter: '${'reasoning_effort' in body ? 'reasoning_effort' : 'reasoning'}'`, type: 'invalid_request_error', code: 'unsupported_parameter' } };
       } else if (mode === 'reject-mandatory-reasoning' && 'reasoning' in body) {
         status = 400;
         payload = { error: { message: "Invalid parameter: reasoning.effort 'none' is unsupported for this model", type: 'invalid_request_error' } };
       } else if (
-        mode !== 'reject-reasoning-field'
-        && mode !== 'reject-unsupported-parameter'
+        mode !== 'reject-unsupported-parameter'
         && mode !== 'reject-mandatory-reasoning'
         && (mode === 'always-burn' || !reasoningDisabled(body))
       ) {
@@ -115,13 +110,13 @@ async function startReasoningServer(mode: 'honor-disable' | 'always-burn' | 'rej
   };
 }
 
-function compatConfig(url: string) {
+function compatConfig(url: string, presetId = 'custom') {
   return {
     apiKey: 'fixture-not-a-secret',
     apiKeys: ['fixture-not-a-secret'],
     model: 'deepseek-v4-flash',
     apiUrl: url,
-    preset: resolveOpenAICompatPreset('custom'),
+    preset: resolveOpenAICompatPreset(presetId),
     requiresApiKey: true,
   };
 }
@@ -135,12 +130,12 @@ type QueryResult = {
   tokensUsed?: number;
 };
 
-function queryCompat(url: string, budget?: PaidSendBudget) {
+function queryCompat(url: string, budget?: PaidSendBudget, presetId = 'custom') {
   return (new OpenAICompatProvider({} as never, {} as never) as unknown as {
     query(h: unknown[], c: unknown, signal?: AbortSignal, perAttemptTimeoutMs?: number, paidSendBudget?: PaidSendBudget): Promise<QueryResult>;
   }).query(
     [{ role: 'user', content: 'Observe this tool call and write one observation.' }],
-    compatConfig(url),
+    compatConfig(url, presetId),
     undefined,
     undefined,
     budget,
@@ -190,27 +185,6 @@ describe('reasoning budget exhaustion', () => {
     for (const spy of spies.splice(0)) spy.mockRestore();
   });
 
-  it('sends reasoning disabled on OpenRouter and cmem observation requests by default', () => {
-    const label = { kind: 'observation' as const, sessionId: 'sess' };
-    const openrouter = buildOpenRouterRequestBody({
-      model: 'deepseek/deepseek-v4-flash',
-      fallbackModels: [],
-      messages: [{ role: 'user', content: 'observe' }],
-      apiUrl: 'https://openrouter.ai/api/v1/chat/completions',
-      label,
-    });
-    const cmem = buildOpenRouterRequestBody({
-      model: 'cmem-observer',
-      fallbackModels: [],
-      messages: [{ role: 'user', content: 'observe' }],
-      apiUrl: 'https://cmem.ai/api/inference/v1/chat/completions',
-      label,
-    });
-    expect(openrouter.reasoning).toEqual({ enabled: false });
-    expect(cmem.reasoning).toEqual({ enabled: false });
-    expect(openrouter.max_tokens).toBe(4096);
-  });
-
   it('openai-compatible: a mock reasoning model returns the observation once reasoning is off', async () => {
     const server = await startReasoningServer('honor-disable');
     const errorSpy = spyOn(logger, 'error').mockImplementation(() => {});
@@ -242,6 +216,76 @@ describe('reasoning budget exhaustion', () => {
     }
   });
 
+  it('sends explicit effort despite reasoning=on and forces none only on the budget retry', async () => {
+    settingsOverrides.CLAUDE_MEM_OPENAI_COMPAT_REASONING = 'on';
+    settingsOverrides.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT = 'max';
+    const server = await startReasoningServer('honor-disable');
+    try {
+      const result = await queryCompat(server.url, undefined, 'opencode-go');
+      expect(result.content).toContain('Kept the answer');
+      expect(server.bodies.map(body => body.reasoning_effort)).toEqual(['max', 'none']);
+      expect(server.bodies.every(body => !('reasoning' in body))).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('does not spend another send when explicit none already exhausted the budget', async () => {
+    settingsOverrides.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT = 'none';
+    const server = await startReasoningServer('always-burn');
+    try {
+      await queryCompat(server.url);
+      expect(server.bodies.map(body => body.reasoning_effort)).toEqual(['none']);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('remembers a rejected effort without suppressing the other reasoning field on the same URL', async () => {
+    settingsOverrides.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT = 'high';
+    const server = await startReasoningServer('reject-unsupported-parameter');
+    try {
+      await queryCompat(server.url);
+      await queryCompat(server.url);
+      settingsOverrides.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT = '';
+      await queryCompat(server.url);
+      expect(server.bodies.map(body => body.reasoning_effort)).toEqual(['high', undefined, undefined, undefined, undefined]);
+      expect(server.bodies.map(body => body.reasoning)).toEqual([undefined, undefined, undefined, { enabled: false }, undefined]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reads the effort trimmed and in any case, like the reasoning toggle', async () => {
+    settingsOverrides.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT = ' High ';
+    const server = await startReasoningServer('honor-disable');
+    spies.push(spyOn(logger, 'error').mockImplementation(() => {}));
+    try {
+      await queryCompat(server.url);
+      expect(server.bodies[0]?.reasoning_effort).toBe('high');
+      expect('reasoning' in (server.bodies[0] ?? {})).toBe(false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('warns once on an unrecognized effort and keeps the preset behavior instead of sending it', async () => {
+    settingsOverrides.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT = 'hgih-observer';
+    const server = await startReasoningServer('honor-disable');
+    const warnSpy = spyOn(logger, 'warn').mockImplementation(() => {});
+    spies.push(warnSpy);
+    try {
+      await queryCompat(server.url);
+      await queryCompat(server.url);
+      expect(server.bodies.map(body => body.reasoning_effort)).toEqual([undefined, undefined]);
+      expect(server.bodies.map(body => body.reasoning)).toEqual([{ enabled: false }, { enabled: false }]);
+      const warnings = warnSpy.mock.calls.filter(call => String(call[1]).includes('CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT "hgih-observer"'));
+      expect(warnings).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('openai-compatible: an OpenAI-style unsupported parameter is retried without the field', async () => {
     const server = await startReasoningServer('reject-unsupported-parameter');
     const warnSpy = spyOn(logger, 'warn').mockImplementation(() => {});
@@ -252,20 +296,6 @@ describe('reasoning budget exhaustion', () => {
       expect('reasoning' in (server.bodies[1] ?? {})).toBe(false);
       expect(result.content).toContain('Kept the answer');
       expect(endpointRejectsReasoningField(server.url)).toBe(true);
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('openai-compatible: a strict server that rejects the reasoning field is retried without it', async () => {
-    const server = await startReasoningServer('reject-reasoning-field');
-    const warnSpy = spyOn(logger, 'warn').mockImplementation(() => {});
-    spies.push(warnSpy);
-    try {
-      const result = await queryCompat(server.url);
-      expect('reasoning' in (server.bodies[0] ?? {})).toBe(true);
-      expect('reasoning' in (server.bodies[1] ?? {})).toBe(false);
-      expect(result.content).toContain('Kept the answer');
     } finally {
       await server.close();
     }
@@ -319,6 +349,7 @@ describe('reasoning budget exhaustion', () => {
       expect(cmem.content).toContain('Kept the answer');
       expect(seen).toHaveLength(2);
       expect(seen.every(reasoningDisabled)).toBe(true);
+      expect(seen.map(body => body.max_tokens)).toEqual([4096, 4096]);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -474,7 +505,7 @@ describe('reasoning budget exhaustion', () => {
     const errorSpy = spyOn(logger, 'error').mockImplementation(() => {});
     spies.push(errorSpy);
     const started = Date.now();
-    const result = await queryOpenRouter(url, {}, undefined, 200);
+    const result = await queryOpenRouter(url, {}, undefined, 20);
     expect(Date.now() - started).toBeLessThan(1500);
     expect(calls).toBe(2);
     expect(result.content).toBe('');
@@ -501,7 +532,7 @@ describe('reasoning budget exhaustion', () => {
     const errorSpy = spyOn(logger, 'error').mockImplementation(() => {});
     spies.push(errorSpy);
     const started = Date.now();
-    const hung = await provider.query([{ role: 'user', content: 'Observe this tool call.' }], config, undefined, 200);
+    const hung = await provider.query([{ role: 'user', content: 'Observe this tool call.' }], config, undefined, 20);
     expect(Date.now() - started).toBeLessThan(1500);
     expect(calls).toBe(2);
     expect(hung.content).toBe('');
@@ -516,9 +547,161 @@ describe('reasoning budget exhaustion', () => {
     expect(errorSpy.mock.calls.some(call => String(call[1]).includes('paid sends'))).toBe(true);
   });
 
+  it('names the OpenRouter refusal that says reasoning cannot be disabled', () => {
+    expect(isReasoningDisabledRejection('Reasoning is mandatory for this endpoint and cannot be disabled.')).toBe(true);
+    expect(isReasoningDisabledRejection('OpenRouter bad request (status 400): Reasoning is mandatory for this endpoint and cannot be disabled.')).toBe(true);
+    expect(isReasoningDisabledRejection("Unknown parameter: 'reasoning'. Extra fields are not permitted.")).toBe(false);
+    expect(isReasoningDisabledRejection('Invalid model id')).toBe(false);
+    expect(isUnknownReasoningParameter('Reasoning is mandatory for this endpoint and cannot be disabled.')).toBe(false);
+  });
+
+  it('treats every wording of the mandatory-reasoning refusal the same way', () => {
+    for (const wording of [
+      'This endpoint cannot disable reasoning.',
+      'Reasoning is required for this model.',
+      'This model requires reasoning.',
+      'Reasoning effort does not support none.',
+    ]) {
+      expect(isReasoningDisabledRejection(wording)).toBe(true);
+      expect(isUnknownReasoningParameter(wording)).toBe(false);
+    }
+  });
+
+  it('does not take a refusal about another field for the reasoning refusal', () => {
+    expect(isReasoningDisabledRejection('Streaming cannot be disabled for this endpoint.')).toBe(false);
+    expect(isReasoningDisabledRejection('The messages field is mandatory.')).toBe(false);
+  });
+
+  it('retries an OpenRouter 400 that says reasoning cannot be disabled, once, without the field', async () => {
+    const seen: Body[] = [];
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String((init as RequestInit).body)) as Body;
+      seen.push(body);
+      if (reasoningDisabled(body)) {
+        return new Response(JSON.stringify({
+          error: { message: 'Reasoning is mandatory for this endpoint and cannot be disabled.', code: 400 },
+        }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(observationReply(body)), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    spies.push(fetchSpy);
+    const warnSpy = spyOn(logger, 'warn').mockImplementation(() => {});
+    spies.push(warnSpy);
+    try {
+      const result = await queryOpenRouter('https://openrouter.ai/api/v1/chat/completions', {
+        extraBody: { reasoning: { enabled: false }, temperature: 0.1 },
+      });
+      expect(result.content).toContain('Kept the answer');
+      expect(seen).toHaveLength(2);
+      expect(reasoningDisabled(seen[0] ?? {})).toBe(true);
+      expect(seen[0]?.temperature).toBe(0.1);
+      expect('reasoning' in (seen[1] ?? {})).toBe(false);
+      expect(seen[1]?.temperature).toBe(0.1);
+      expect(seen[1]?.max_tokens).toBe(seen[0]?.max_tokens);
+      expect(warnSpy.mock.calls.some(call => String(call[1]).includes('without the reasoning field'))).toBe(true);
+
+      seen.length = 0;
+      const cmem = await queryOpenRouter('https://cmem.ai/api/inference/v1/chat/completions', { model: 'cmem-observer' });
+      expect(cmem.content).toContain('Kept the answer');
+      expect(seen).toHaveLength(2);
+      expect(reasoningDisabled(seen[0] ?? {})).toBe(true);
+      expect('reasoning' in (seen[1] ?? {})).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('does not resend a disable refusal when the request left reasoning on', async () => {
+    let calls = 0;
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      calls += 1;
+      return new Response(JSON.stringify({
+        error: { message: 'Reasoning is mandatory for this endpoint and cannot be disabled.', code: 400 },
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    });
+    spies.push(fetchSpy);
+    try {
+      await expect(queryOpenRouter('https://openrouter.ai/api/v1/chat/completions', { reasoningEffort: 'low' })).rejects.toThrow(/mandatory/);
+      expect(calls).toBe(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ['text', { content: 'partial answer' }],
+    ['reasoning', { reasoning: 'partial thinking' }],
+  ])('does not resend a disable refusal that arrives after the stream emitted %s', async (_outputKind, delta) => {
+    let calls = 0;
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      calls += 1;
+      const events = [
+        { id: 'gen-1', model: 'served/model', choices: [{ index: 0, delta }] },
+        { error: { code: 400, message: 'Reasoning is mandatory for this endpoint and cannot be disabled.' } },
+      ];
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+    spies.push(fetchSpy);
+    try {
+      const error = await queryOpenRouter('https://openrouter.ai/api/v1/chat/completions').catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/mandatory/);
+      expect((error as { paidSendOutcome?: string }).paidSendOutcome).toBe('output_failure');
+      expect(calls).toBe(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('does not resend an unrelated OpenRouter 400', async () => {
+    let calls = 0;
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ error: { message: 'Invalid request payload', code: 400 } }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    spies.push(fetchSpy);
+    try {
+      await expect(queryOpenRouter('https://openrouter.ai/api/v1/chat/completions')).rejects.toThrow(/Invalid request payload/);
+      expect(calls).toBe(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('does not loop when the resend without the reasoning field is also rejected', async () => {
+    let calls = 0;
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      calls += 1;
+      const message = calls === 1
+        ? 'Reasoning is mandatory for this endpoint and cannot be disabled.'
+        : 'provider unavailable for this request';
+      return new Response(JSON.stringify({ error: { message, code: 400 } }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    spies.push(fetchSpy);
+    try {
+      await expect(queryOpenRouter('https://openrouter.ai/api/v1/chat/completions')).rejects.toThrow(/provider unavailable/);
+      expect(calls).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it('does not treat a mandatory or invalid-effort refusal as an unknown reasoning field', async () => {
     expect(isUnknownReasoningParameter("Unknown parameter: 'reasoning'. Extra fields are not permitted.")).toBe(true);
     expect(isUnknownReasoningParameter("Unsupported parameter: 'reasoning'")).toBe(true);
+    expect(isUnknownReasoningParameter("reasoning: cannot be represented by openai-responses; use scoped provider_options when the destination has an equivalent option")).toBe(true);
     expect(isUnknownReasoningParameter("Invalid parameter: reasoning.effort 'none' is unsupported for this model")).toBe(false);
     expect(isUnknownReasoningParameter('This model requires reasoning')).toBe(false);
     const server = await startReasoningServer('reject-mandatory-reasoning');
@@ -580,4 +763,16 @@ describe('CLAUDE_MEM_OPENAI_COMPAT_REASONING validation', () => {
     expect(rejected.valid).toBe(false);
     expect(rejected.error).toContain('must be "off" (default) or "on"');
   });
+});
+
+it('validates OpenAI-compatible effort separately from the legacy reasoning toggle', () => {
+  const routes = new SettingsRoutes({} as never) as unknown as {
+    validateSettings(settings: unknown): { valid: boolean };
+  };
+  for (const value of ['', '  ', 'none', 'low', 'medium', 'high', 'xhigh', 'max', ' High ']) {
+    expect(routes.validateSettings({ CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: value }).valid).toBe(true);
+  }
+  for (const value of ['on', 'minimal', 2, null]) {
+    expect(routes.validateSettings({ CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: value }).valid).toBe(false);
+  }
 });

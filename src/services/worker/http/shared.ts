@@ -7,7 +7,9 @@ import { stripMemoryTags } from '../../../utils/tag-stripping.js';
 import { isProjectExcluded } from '../../../utils/project-filter.js';
 import { shouldSkipAgentObservation } from '../../../shared/should-skip-agent-observation.js';
 import { isToolSkipped } from '../../../shared/is-tool-skipped.js';
+import { isShellCommandSkipped } from '../../../shared/shell-command-skip.js';
 import { SettingsDefaultsManager } from '../../../shared/SettingsDefaultsManager.js';
+import { isObserverCaptureEnabled } from '../../../shared/observer-capture.js';
 import { USER_SETTINGS_PATH } from '../../../shared/paths.js';
 import { getProjectContext } from '../../../utils/project-name.js';
 import { normalizePlatformSource } from '../../../shared/platform-source.js';
@@ -18,7 +20,6 @@ import { isRecursiveMemoryTool, isExplicitMemoryWrite } from '../../../shared/me
 import { workStateTool } from '../../../shared/work-state-telemetry.js';
 import { recordWorkStateTool, isPublicWorkStateTurn } from '../../telemetry/work-state.js';
 import { AGENT_LIFECYCLE_LIST, agentStopFields } from '../../work-view/agent-lifecycle.mjs';
-import type { TranscriptCheckpointGate } from '../../transcripts/types.js';
 import { committedMediaEventResult } from '../../media/linkage.js';
 import { captureObservationMedia } from '../../media/capture.js';
 import type { MediaEventIdentity } from '../../../shared/media-contract.js';
@@ -26,11 +27,15 @@ import type { SpooledDeliverablesPayload } from '../../../shared/hook-spool.js';
 import { getDirtyFilesBuffer } from '../../code-graph/DirtyFilesBuffer.js';
 import { isInsideDeliverablesDir, resolveDeliverablesDir } from '../../../shared/deliverables.js';
 import { statSync } from 'fs';
+import { admitDeliverableReviews, safeReviewBucketPath } from '../../work-view/automatic-deliverable-reviews.js';
+import { isPrivatePrompt } from '../../../shared/deliverables-transcript.js';
+import { isExpiredObserverEvent } from '../../../shared/observer-work-policy.js';
 
 export interface IngestContext {
   sessionManager: SessionManager;
   dbManager: DatabaseManager;
   eventBroadcaster: SessionEventBroadcaster;
+  notifyReviewStackChanged?: () => void;
   ensureGeneratorRunning?: (sessionDbId: number, source: string) => void | Promise<void>;
 }
 
@@ -51,43 +56,11 @@ const KIMI_BOOKKEEPING_TOOLS = new Set([
   'CronDelete',
 ]);
 
-// Compile each CLAUDE_MEM_SKIP_BASH_PATTERNS value once, not per observation:
-// ingestObservation runs on the hot path. A cached `null` marks a value that
-// failed to compile, so an invalid regex warns once instead of on every Bash
-// command until the setting is fixed.
-const bashPatternCache = new Map<string, RegExp | null>();
-
-function getBashSkipPattern(pattern: string): RegExp | null {
-  const cached = bashPatternCache.get(pattern);
-  if (cached !== undefined) return cached;
-
-  let compiled: RegExp | null = null;
-  try {
-    compiled = new RegExp(pattern);
-  } catch (error) {
-    logger.warn('INGEST', 'Invalid CLAUDE_MEM_SKIP_BASH_PATTERNS regex — ignoring', {
-      pattern,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-  bashPatternCache.set(pattern, compiled);
-  return compiled;
-}
-
-// The shell command CLAUDE_MEM_SKIP_BASH_PATTERNS is matched against. Claude
-// Code sends `Bash` + `command` (Cursor and Windsurf adapters normalize to the
-// same shape); the Codex transcript watcher sends `exec_command` + `cmd`; on
-// Windows the primary shell arrives as `PowerShell` + `command` (issue #4745 —
-// without this branch the setting silently did nothing there).
-function shellCommandOf(toolName: string, toolInput: unknown): string {
-  if (!toolInput || typeof toolInput !== 'object') return '';
-  const input = toolInput as { command?: unknown; cmd?: unknown };
-  const command =
-    toolName === 'Bash' || toolName === 'PowerShell' ? input.command
-    : toolName === 'exec_command' ? input.cmd
-    : undefined;
-  return typeof command === 'string' ? command : '';
-}
+// Hermes keeps native names in its source evidence. Match their capabilities
+// against the common capture filters without rewriting that evidence.
+const HERMES_FILTER_TOOL_NAMES = new Map([
+  ['terminal', 'Bash'], ['read_file', 'Read'], ['write_file', 'Write'], ['patch', 'Edit'],
+]);
 
 export function setIngestContext(next: IngestContext): void {
   ctx = next;
@@ -109,26 +82,6 @@ export function requireIngestContext(): IngestContext {
 }
 
 /**
- * The in-process transcript watcher's view of the observation buffer. The
- * buffer lives in RAM, so a watcher checkpoint may only move past lines whose
- * buffered work is stored; otherwise a restart resumes past work it lost.
- */
-export const transcriptCheckpointGate: TranscriptCheckpointGate = {
-  sequence: () => requireIngestContext().sessionManager.getLastBufferedMessageId(),
-  drainedThrough: (sessions, sequence) => {
-    const { sessionManager, dbManager } = requireIngestContext();
-    const store = dbManager.getSessionStore();
-    for (const [contentSessionId, platformSource] of sessions) {
-      const sessionDbId = store.findSessionDbIdByContentSessionId(contentSessionId, normalizePlatformSource(platformSource));
-      if (sessionDbId === null) continue;
-      const oldest = sessionManager.getOldestPendingMessageId(sessionDbId);
-      if (oldest !== null && oldest <= sequence) return false;
-    }
-    return true;
-  },
-};
-
-/**
  * Durable callers (the hook spool drain) pass `markHandedOff`: ingest calls it
  * synchronously the moment the request is irrevocably accepted — enqueued in
  * the SessionManager or recorded in the DB — and before any async
@@ -145,9 +98,27 @@ export type IngestResult =
   | { ok: true; status: 'skipped'; reason: string }
   | { ok: false; reason: string; status?: number };
 
+/**
+ * A skip because the user deleted the session is logged with its reason,
+ * never silent: what was kept out, and why it could not be new work.
+ */
+export function logDeletedSessionSkip(
+  what: string,
+  why: 'not_newer_than_deletion' | 'session_not_recaptured',
+  platformSource: string,
+  contentSessionId: string,
+  detail: Record<string, unknown> = {},
+): void {
+  logger.info('INGEST', `Skipped ${what}: its session was deleted (${why})`, {
+    reason: 'session_deleted', why, platformSource, contentSessionId, ...detail,
+  });
+}
+
 export interface ObservationPayload {
   contentSessionId: string;
   toolName: string;
+  /** Host spelling before semantic normalization, used only for exclusion matching. */
+  nativeToolName?: string;
   toolInput?: unknown;
   toolResponse?: unknown;
   cwd?: string;
@@ -173,11 +144,23 @@ export interface ObservationPayload {
    * was current then, not at drain time. HTTP callers omit it (= now).
    */
   enqueuedAtEpochMs?: number;
+  /**
+   * When the tool use happened at its source: the hook's clock, or the
+   * transcript line's own timestamp (null when the line carries none). Only
+   * this proves an event in a deleted session is new work after the deletion
+   * (SessionStore.isBeforeSessionDeletion); arrival time does not, since a
+   * transcript re-read arrives now too.
+   */
+  eventOccurredAtEpochMs?: number | null;
 }
 
 export async function ingestObservation(payload: ObservationPayload, handoff: IngestHandoff = {}): Promise<IngestResult> {
   if (isRecursiveMemoryTool(payload.toolName)) {
     return { ok: true, status: 'skipped', reason: 'memory_retrieval' };
+  }
+  const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+  if (!isObserverCaptureEnabled(settings)) {
+    return { ok: true, status: 'skipped', reason: 'observer_disabled' };
   }
   const { sessionManager, dbManager, eventBroadcaster, ensureGeneratorRunning } = requireIngestContext();
 
@@ -187,8 +170,6 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
   // Same fallback as session init: an empty project makes cloud sync quarantine
   // every content line the session produces (#4772).
   const project = projectContext?.primary || 'unknown';
-
-  const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
 
   if (cwd && isProjectExcluded(cwd, settings.CLAUDE_MEM_EXCLUDED_PROJECTS)) {
     return { ok: true, status: 'skipped', reason: 'project_excluded' };
@@ -217,7 +198,10 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     } catch { /* A telemetry lookup must not turn a skipped tool into an error. */ }
   }
 
-  if (isToolSkipped(payload.toolName, settings.CLAUDE_MEM_SKIP_TOOLS)) {
+  const filterToolName = platformSource === 'hermes'
+    ? HERMES_FILTER_TOOL_NAMES.get(payload.toolName) ?? payload.toolName : payload.toolName;
+  if (isToolSkipped(payload.toolName, settings.CLAUDE_MEM_SKIP_TOOLS, payload.nativeToolName)
+    || isToolSkipped(filterToolName, settings.CLAUDE_MEM_SKIP_TOOLS)) {
     if (payload.toolName === 'Skill') {
       const { skill_id, skill_source } = classifySkillId(
         skillNameFromToolInput(payload.toolName, payload.toolInput),
@@ -235,15 +219,8 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     return { ok: true, status: 'skipped', reason: 'tool_excluded' };
   }
 
-  const skipBashPatterns = settings.CLAUDE_MEM_SKIP_BASH_PATTERNS.trim();
-  const command = skipBashPatterns ? shellCommandOf(payload.toolName, payload.toolInput) : '';
-  if (command) {
-    // A bad user regex never throws here — getBashSkipPattern returns null, so the
-    // command is captured as if no pattern was set.
-    const pattern = getBashSkipPattern(skipBashPatterns);
-    if (pattern && pattern.test(command)) {
-      return { ok: true, status: 'skipped', reason: 'bash_pattern_excluded' };
-    }
+  if (isShellCommandSkipped(filterToolName, payload.toolInput, settings)) {
+    return { ok: true, status: 'skipped', reason: 'bash_pattern_excluded' };
   }
 
   // #2736 — defense in depth: the hook handler already filters subagent
@@ -256,9 +233,10 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
   }
 
   const fileOperationTools = new Set(['Edit', 'Write', 'Read', 'NotebookEdit', 'edit_file', 'write_file']);
-  if (fileOperationTools.has(payload.toolName) && payload.toolInput && typeof payload.toolInput === 'object') {
-    const input = payload.toolInput as { file_path?: string; Path?: string; path?: string; notebook_path?: string };
-    const filePath = input.file_path || input.Path || input.path || input.notebook_path;
+  if (fileOperationTools.has(filterToolName) && payload.toolInput && typeof payload.toolInput === 'object') {
+    const input = payload.toolInput as { file_path?: string; Path?: string; notebook_path?: string; path?: unknown };
+    const filePath = input.file_path || input.Path || input.notebook_path
+      || (typeof input.path === 'string' ? input.path : '');
     if (filePath && filePath.includes('session-memory')) {
       return { ok: true, status: 'skipped', reason: 'session_memory_meta' };
     }
@@ -315,11 +293,17 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
   let sessionDbId: number;
   let promptNumber: number;
   try {
-    sessionDbId = store.createSDKSession(payload.contentSessionId, project, '', undefined, platformSource);
+    sessionDbId = store.createSDKSession(payload.contentSessionId, project, '', undefined, platformSource, payload.eventOccurredAtEpochMs);
     if (cwd) store.setSessionCwd(sessionDbId, cwd, projectContext?.keySource);
     promptNumber = store.getPromptNumberFromUserPrompts(payload.contentSessionId, sessionDbId, payload.enqueuedAtEpochMs);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (message === 'session_deleted') {
+      logDeletedSessionSkip('a tool use', 'not_newer_than_deletion', platformSource, payload.contentSessionId, {
+        toolName: payload.toolName, toolUseId: payload.toolUseId, eventOccurredAtEpochMs: payload.eventOccurredAtEpochMs ?? null,
+      });
+      return { ok: true, status: 'skipped', reason: 'session_deleted' };
+    }
     logger.error('INGEST', 'Observation session resolution failed', {
       contentSessionId: payload.contentSessionId,
       toolName: payload.toolName,
@@ -345,8 +329,8 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
 
   // Media capture runs only after every tracking/privacy/subagent gate above
   // and before serialization, so neither the tool_uses backup nor the RAM
-  // observer text ever holds a recognized image body. Capture is off by
-  // default; disabled capture still replaces bodies with bounded descriptors.
+  // observer text ever holds a recognized image body. Capture is on by
+  // default ("Keep images"); disabled capture still replaces bodies with bounded descriptors.
   // Media inference is a separate flag and is not consulted here.
   const mediaCaptureEnabled = settings.CLAUDE_MEM_MEDIA_CAPTURE_ENABLED === 'true';
   const media = await captureObservationMedia({
@@ -360,7 +344,15 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     toolInput: payload.toolInput,
     toolResponse: payload.toolResponse,
     cwd,
-  }, mediaCaptureEnabled ? dbManager.getMediaStore() : undefined);
+  }, mediaCaptureEnabled ? () => dbManager.getMediaStore() : undefined);
+  // Explicit DELETE may commit while media conversion yields. Do not restore
+  // its raw tool-use side index or put the stale observation into RAM.
+  if (store.isBeforeSessionDeletion(platformSource, payload.contentSessionId, payload.eventOccurredAtEpochMs)) {
+    logDeletedSessionSkip('a tool use (deleted during media capture)', 'not_newer_than_deletion', platformSource, payload.contentSessionId, {
+      toolName: payload.toolName, toolUseId: payload.toolUseId, eventOccurredAtEpochMs: payload.eventOccurredAtEpochMs ?? null,
+    });
+    return { ok: true, status: 'skipped', reason: 'session_deleted' };
+  }
   const cleanedToolInput = media.toolInput !== undefined
     ? stripMemoryTags(JSON.stringify(media.toolInput))
     : '{}';
@@ -396,6 +388,14 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
         orSessionId: typeof payload.orSessionId === 'string' ? payload.orSessionId : null,
       });
     } catch (error) {
+      // A concurrent SQLite connection can delete the session after the
+      // post-capture check. The write trigger closes that final DB race.
+      if (error instanceof Error && error.message === 'session_deleted') {
+        logDeletedSessionSkip('a tool use (deleted before its raw backup write)', 'not_newer_than_deletion', platformSource, payload.contentSessionId, {
+          toolName: payload.toolName, toolUseId: payload.toolUseId, eventOccurredAtEpochMs: payload.eventOccurredAtEpochMs ?? null,
+        });
+        return { ok: true, status: 'skipped', reason: 'session_deleted' };
+      }
       logger.warn('INGEST', 'tool_uses backup write failed (observation still queued)', {
         sessionId: sessionDbId,
         toolName: payload.toolName,
@@ -408,6 +408,25 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     // The explicit note is already stored. Its raw receipt above is useful,
     // but observing the echo would duplicate it and buy another provider call.
     return { ok: true, status: 'skipped', reason: 'explicit_memory_write' };
+  }
+
+  // Keep the raw side-index upsert above even on a replay: it may add a late
+  // tool response. A terminal result marker, unlike that pre-commit raw row,
+  // proves the observer result was stored before the worker buffer disappeared.
+  if (payload.toolUseId) {
+    try {
+      if (store.hasCommittedToolUse(platformSource, payload.contentSessionId, payload.toolUseId)) {
+        return { ok: true, status: 'skipped', reason: 'already_processed' };
+      }
+    } catch (error) {
+      // A failed lookup cannot tell a replay from new work. Fail toward no
+      // spend: a DB fault must never turn a replay into unrequested paid work.
+      logger.error('INGEST', 'Committed tool-use lookup failed; observation skipped, not queued', {
+        sessionId: sessionDbId,
+        toolName: payload.toolName,
+      }, error instanceof Error ? error : new Error(String(error)));
+      return { ok: true, status: 'skipped', reason: 'committed_lookup_failed' };
+    }
   }
 
   // Replay recovery: a source event whose text outcome, observation rows and
@@ -425,7 +444,10 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     }
   }
 
-  sessionManager.queueObservation(sessionDbId, {
+  if (payload.enqueuedAtEpochMs !== undefined && isExpiredObserverEvent(payload.enqueuedAtEpochMs)) {
+    return { ok: true, status: 'skipped', reason: 'expired_live_capture' };
+  }
+  const queuedMessageId = sessionManager.queueObservation(sessionDbId, {
     tool_name: payload.toolName,
     tool_input: cleanedToolInput,
     tool_response: cleanedToolResponse,
@@ -450,6 +472,7 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     ...(media.refs.length ? { mediaRefs: media.refs, mediaEventKey: media.eventKey } : {}),
     ...(media.failures.length ? { mediaFailures: media.failures } : {}),
   }, payload.enqueuedAtEpochMs);
+  if (queuedMessageId === 0) return { ok: true, status: 'skipped', reason: 'duplicate_or_live_buffer_limit' };
   // Enqueued: the hand-off point. Synchronously, before the generator kick.
   handoff.markHandedOff?.();
 
@@ -492,6 +515,11 @@ export async function ingestSummarize(
   const { sessionManager, dbManager, eventBroadcaster, ensureGeneratorRunning } = deps;
   const { contentSessionId, platformSource, observedModel, observedBilling } = payload;
 
+  const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+  if (!isObserverCaptureEnabled(settings)) {
+    return { status: 'skipped', reason: 'observer_disabled' };
+  }
+
   if (payload.agentId) {
     return { status: 'skipped', reason: 'subagent_context' };
   }
@@ -501,8 +529,13 @@ export async function ingestSummarize(
   // Summarize only a session the worker knows. Creating a row here gave every
   // idle turn of a session nothing else recorded (an excluded checkout, a
   // skipped init) an empty-project row and a paid observer call (R5-1).
+  // A deleted session has a row again only once new work recreated it.
   const sessionDbId = store.findSessionDbIdByContentSessionId(contentSessionId, platformSource);
   if (sessionDbId === null) {
+    if (store.isSessionDeleted(platformSource, contentSessionId)) {
+      logDeletedSessionSkip('a summary request', 'session_not_recaptured', platformSource, contentSessionId);
+      return { status: 'skipped', reason: 'session_deleted' };
+    }
     return { status: 'unknown_session' };
   }
 
@@ -523,7 +556,6 @@ export async function ingestSummarize(
   const requestCwd = typeof payload.cwd === 'string' ? payload.cwd.trim() : '';
   const checkoutCwd = requestCwd || store.getSessionCwd(sessionDbId);
   if (checkoutCwd) {
-    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
     if (isProjectExcluded(checkoutCwd, settings.CLAUDE_MEM_EXCLUDED_PROJECTS)) {
       return { status: 'skipped', reason: 'project_excluded' };
     }
@@ -538,7 +570,15 @@ export async function ingestSummarize(
     }
   }
 
-  const promptNumber = store.getPromptNumberFromUserPrompts(contentSessionId, sessionDbId, payload.enqueuedAtEpochMs);
+  const promptNumber = store.getPromptNumberFromUserPrompts(
+    contentSessionId, sessionDbId, payload.enqueuedAtEpochMs,
+    // A summary belongs to the turn whose reply it summarizes. With the Stop
+    // hook's enqueue time that turn resolves at or before it, private anchor
+    // included, so a private turn's own summary is dropped. Without a time
+    // there is no moment to place, so it is filed under the last recorded turn
+    // as before: a late Stop must not be mistaken for a private turn that has
+    // since started.
+    { includePrivateTurns: payload.enqueuedAtEpochMs !== undefined });
 
   const privacy = PrivacyCheckValidator.checkUserPromptPrivacy(
     store,
@@ -554,7 +594,11 @@ export async function ingestSummarize(
   const cleanedLastAssistantMessage = payload.lastAssistantMessage
     ? stripMemoryTags(String(payload.lastAssistantMessage))
     : payload.lastAssistantMessage;
-  sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage, promptNumber, payload.enqueuedAtEpochMs);
+  if (payload.enqueuedAtEpochMs !== undefined && isExpiredObserverEvent(payload.enqueuedAtEpochMs)) {
+    return { status: 'skipped', reason: 'expired_live_capture' };
+  }
+  const queuedMessageId = sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage, promptNumber, payload.enqueuedAtEpochMs, payload.cwd);
+  if (queuedMessageId === 0) return { status: 'skipped', reason: 'live_buffer_limit' };
   // Enqueued: the hand-off point. Synchronously, before the generator kick.
   handoff.markHandedOff?.();
 
@@ -573,15 +617,11 @@ export interface SessionEndPayload {
 
 export interface DeliverablesIngestResult {
   status: 'accepted' | 'skipped';
-  reason?: 'project_excluded' | 'private';
+  reason?: 'project_excluded' | 'private' | 'session_deleted';
   stored: number;
   duplicates: number;
   /** Copies this worker cannot open (not a file on its disk inside the deliverables directory): logged, not recorded. */
   unavailable: number;
-}
-
-function isRegularFile(path: string): boolean {
-  try { return statSync(path).isFile(); } catch { return false; }
 }
 
 /**
@@ -614,6 +654,11 @@ export function ingestDeliverables(
 
   const store = dbManager.getSessionStore();
   const sessionDbId = store.findSessionDbIdByContentSessionId(contentSessionId, platformSource);
+  const sessionDeleted = store.isSessionDeleted(platformSource, contentSessionId);
+  if (sessionDeleted && sessionDbId === null) {
+    logDeletedSessionSkip('a deliverables record', 'session_not_recaptured', platformSource, contentSessionId, { files: files.length });
+    return { status: 'skipped', reason: 'session_deleted', ...nothing };
+  }
   if (sessionDbId !== null) {
     const promptNumber = store.getPromptNumberFromUserPrompts(contentSessionId, sessionDbId, payload.enqueuedAtEpochMs);
     const privacy = PrivacyCheckValidator.checkUserPromptPrivacy(store, contentSessionId, promptNumber, 'deliverables', sessionDbId);
@@ -622,36 +667,50 @@ export function ingestDeliverables(
     }
   }
 
-  const deliverablesDir = resolveDeliverablesDir();
+  const ids: number[] = [];
   let stored = 0;
   let duplicates = 0;
   let unavailable = 0;
-  for (const file of files) {
-    if (!isInsideDeliverablesDir(file.bucketPath, deliverablesDir) || !isRegularFile(file.bucketPath)) {
-      unavailable++;
-      logger.warn('HOOK', 'A deliverable names a bucket copy this worker cannot open; not recorded', { project, bucketPath: file.bucketPath, sourcePath: file.sourcePath, deliverablesDir });
-      continue;
+  let beforeDeletion = 0;
+  const reviewChanges = store.db.transaction(() => {
+    for (const file of files) {
+      // A recreated session takes only deliverables made after the deletion.
+      if (sessionDeleted && store.isBeforeSessionDeletion(platformSource, contentSessionId, file.occurredAtEpoch)) {
+        beforeDeletion++;
+        continue;
+      }
+      if (!safeReviewBucketPath(file.bucketPath)) {
+        unavailable++;
+        logger.warn('HOOK', 'A deliverable names a bucket copy this worker cannot open; not recorded', { project, bucketPath: file.bucketPath, sourcePath: file.sourcePath });
+        continue;
+      }
+      const result = store.recordDeliverable({
+        project,
+        contentSessionId,
+        platformSource,
+        agentId: agentId ?? null,
+        title: file.title,
+        kind: file.kind,
+        sourcePath: file.sourcePath,
+        bucketPath: file.bucketPath,
+        bytes: file.bytes,
+        sha256: file.sha256,
+        declared: file.declared,
+        listName: file.list ?? null,
+        field: file.field ?? null,
+        toolUseId: file.toolUseId ?? null,
+        occurredAtEpoch: file.occurredAtEpoch,
+        createdAtEpoch: payload.enqueuedAtEpochMs,
+      });
+      ids.push(result.id);
+      if (result.inserted) stored++;
+      else duplicates++;
     }
-    const result = store.recordDeliverable({
-      project,
-      contentSessionId,
-      platformSource,
-      agentId: agentId ?? null,
-      title: file.title,
-      kind: file.kind,
-      sourcePath: file.sourcePath,
-      bucketPath: file.bucketPath,
-      bytes: file.bytes,
-      sha256: file.sha256,
-      declared: file.declared,
-      listName: file.list ?? null,
-      field: file.field ?? null,
-      toolUseId: file.toolUseId ?? null,
-      occurredAtEpoch: file.occurredAtEpoch,
-      createdAtEpoch: payload.enqueuedAtEpochMs,
-    });
-    if (result.inserted) stored++;
-    else duplicates++;
+    return admitDeliverableReviews(store, ids, settings);
+  }).immediate();
+  if (reviewChanges && ctx?.dbManager === dbManager) ctx.notifyReviewStackChanged?.();
+  if (beforeDeletion > 0) {
+    logDeletedSessionSkip(`${beforeDeletion} deliverable(s)`, 'not_newer_than_deletion', platformSource, contentSessionId);
   }
   // Every row is written: the hand-off point.
   handoff.markHandedOff?.();
@@ -667,6 +726,10 @@ export async function ingestSessionEnd(
   const store = deps.dbManager.getSessionStore();
   const sessionDbId = store.findSessionDbIdByContentSessionId(payload.contentSessionId, payload.platformSource);
   if (sessionDbId === null) {
+    if (store.isSessionDeleted(payload.platformSource, payload.contentSessionId)) {
+      logDeletedSessionSkip('a session end', 'session_not_recaptured', payload.platformSource, payload.contentSessionId);
+      return { status: 'skipped', reason: 'session_deleted' };
+    }
     return { status: 'unknown_session' };
   }
 
@@ -722,16 +785,34 @@ export function ingestAdvisorCalls(
   const project = typeof cwd === 'string' && cwd.trim() ? getProjectContext(cwd).primary : 'unknown';
 
   const store = dbManager.getSessionStore();
-  const sessionDbId = store.createSDKSession(contentSessionId, project, '', undefined, platformSource);
+  // Advice given before the user deleted the session stays out; advice from
+  // new work in the same conversation is recorded.
+  const liveCalls = calls.filter(call => !store.isBeforeSessionDeletion(platformSource, contentSessionId, call.occurredAtEpoch));
+  if (liveCalls.length < calls.length) {
+    logDeletedSessionSkip(`${calls.length - liveCalls.length} advisor call(s)`, 'not_newer_than_deletion', platformSource, contentSessionId);
+    if (liveCalls.length === 0) return { status: 'skipped', reason: 'session_deleted' };
+  }
+  let sessionDbId: number;
+  try {
+    sessionDbId = store.createSDKSession(contentSessionId, project, '', undefined, platformSource,
+      liveCalls.length > 0 ? Math.max(...liveCalls.map(call => call.occurredAtEpoch)) : undefined);
+  } catch (error) {
+    if (error instanceof Error && error.message === 'session_deleted') {
+      logDeletedSessionSkip('advisor calls (deleted while recording)', 'not_newer_than_deletion', platformSource, contentSessionId);
+      return { status: 'skipped', reason: 'session_deleted' };
+    }
+    throw error;
+  }
 
   let stored = 0;
   let duplicates = 0;
   let privateOnly = 0;
-  for (const call of calls) {
+  for (const call of liveCalls) {
     // <private> content never reaches the database, the same rule as
-    // prompts and tool payloads. Advice that was entirely private is dropped.
+    // prompts and tool payloads. A private originating prompt suppresses the
+    // entire call, even when the resulting advice contains no tags.
     const advice = stripMemoryTags(call.advice).trim();
-    if (!advice) {
+    if (!advice || isPrivatePrompt(call.lastUserMessage ?? '')) {
       privateOnly++;
       continue;
     }
@@ -790,6 +871,12 @@ export function ingestSubagentStop(
     return { status: 'skipped', reason: 'project_excluded' };
   }
   const project = typeof payload.cwd === 'string' && payload.cwd.trim() ? getProjectContext(payload.cwd).primary : 'unknown';
+  const store = dbManager.getSessionStore();
+  if (store.isSessionDeleted(payload.platformSource, payload.contentSessionId)
+    && store.findSessionDbIdByContentSessionId(payload.contentSessionId, payload.platformSource) === null) {
+    logDeletedSessionSkip('a subagent stop', 'session_not_recaptured', payload.platformSource, payload.contentSessionId);
+    return { status: 'skipped', reason: 'session_deleted' };
+  }
   const fields = agentStopFields({
     platformSource: normalizePlatformSource(payload.platformSource),
     contentSessionId: payload.contentSessionId,

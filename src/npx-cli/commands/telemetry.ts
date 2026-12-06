@@ -12,8 +12,7 @@ import { styleText } from 'node:util';
 import {
   explainTelemetryConsent,
   loadTelemetryConfig,
-  saveTelemetryConfig,
-  getOrCreateInstallId,
+  recordTelemetryDecision,
   getTelemetryConfigPath,
   type TelemetryConsentSource,
 } from '../../services/telemetry/consent.js';
@@ -44,7 +43,7 @@ const COLLECTED_FIELDS = [
   'is_update        whether an install was an update',
   'interactive      whether the installer ran in a TTY',
   'provider_source  how the installer chose the provider (flag / default / persisted / prompt / browser)',
-  'phase            installer OAuth pairing phase (login / enrollment / deferred)',
+  'phase            installer OAuth pairing phase (login / enrollment)',
   'install_method   npm / bun / pnpm / yarn (launcher of the CLI)',
   'bun_version / uv_version / claude_code_version',
   '                 toolchain versions detected during install',
@@ -86,6 +85,16 @@ const COLLECTED_FIELDS = [
   'skill_id         first-party plugin/skills name or other (never a third-party name)',
   'skill_source     first_party / third_party',
   'skill_trigger    tool (Skill tool) / prompt (typed /skill)',
+  'feature          closed id: a CLI command, an MCP tool name (or other), or a worker action',
+  'corpus_action    build / list / get / delete / rebuild / prime / query / reprime',
+  'question_length  short / medium / long (never the question)',
+  'source           mac / photon / replay',
+  'setting          observe_on / observe_off / focus / default_focus / contacts / connect',
+  'access           ok / missing / no-permission / unreadable / unknown',
+  'transport        json / sse',
+  'counts and flags for corpus size, filter shape, and Messages windows',
+  '                 (observation_count, token_estimate, message_count, chat_count, …)',
+  '                 never names, numbers, questions, answers, or message text',
 ];
 
 const EVENT_NAMES = [
@@ -95,18 +104,44 @@ const EVENT_NAMES = [
   'installer_oauth_completed',
   'installer_oauth_timeout',
   'installer_oauth_start_failed',
-  'installer_oauth_deferred',
+  'trial_activated',
   'uninstall_completed',
+  'auto_update_applied',
+  'auto_update_failed',
   'worker_started',
   'worker_start_failed',
   'worker_stopped',
   'supervisor_registry_degraded',
-  'session_compressed',
-  'context_injected',
+  'usage_limit_hit',
+  'observer_turn_rollup',
+  'context_injected_rollup',
+  'context_read_timed_out',
+  'work_state_usage_rollup',
   'search_performed',
   'skill_invoked',
   'hook_failed',
-  'error_occurred',
+  'work_view_opened',
+  'work_view_switched',
+  'work_view_hosted_plans_viewed',
+  'setup_step_viewed',
+  'setup_step_transitioned',
+  'setup_step_action',
+  'setup_step_error',
+  'setup_page_hidden',
+  'setup_completed',
+  'historical_activity',
+  'install_inferred',
+  'corpus_used',
+  'messages_observer_started',
+  'messages_observer_stopped',
+  'messages_window',
+  'messages_chats_listed',
+  'messages_checked',
+  'messages_settings',
+  'cli_command',
+  'mcp_tool_used',
+  'feature_used',
+  '$exception (redacted error type, message, and stack)',
 ];
 
 const SOURCE_LABELS: Record<TelemetryConsentSource, string> = {
@@ -165,7 +200,7 @@ async function runTelemetryEnable(): Promise<void> {
       '',
       'NEVER collected — not now, not ever:',
       '  prompts or conversation content, file paths, source code,',
-      '  project names, git remotes, search queries, error messages,',
+      '  project names, git remotes, search queries,',
       '  IP addresses, hardware IDs, env values, emails.',
       '',
       `Full details: ${DOCS_URL}`,
@@ -189,25 +224,14 @@ async function runTelemetryEnable(): Promise<void> {
     return;
   }
 
-  // getOrCreateInstallId() persists a config if none exists; reuse its ID.
-  const installId = getOrCreateInstallId();
-  saveTelemetryConfig({
-    enabled: true,
-    installId,
-    decidedAt: new Date().toISOString(),
-  });
+  recordTelemetryDecision(true);
 
   p.log.success(`Telemetry enabled. Config: ${getTelemetryConfigPath()}`);
   p.outro(`Change your mind anytime: ${styleText('cyan', 'npx claude-mem telemetry disable')}`);
 }
 
 function runTelemetryDisable(): void {
-  const existing = loadTelemetryConfig();
-  saveTelemetryConfig({
-    enabled: false,
-    installId: existing?.installId ?? '',
-    decidedAt: new Date().toISOString(),
-  });
+  recordTelemetryDecision(false);
 
   console.log(styleText('green', 'Telemetry disabled.'));
   console.log(`${styleText('bold', 'Config file:')} ${getTelemetryConfigPath()}`);

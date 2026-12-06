@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -13,126 +13,26 @@ import {
   toSpaceFreePath,
 } from '../src/services/integrations/AntigravityCliHooksInstaller.js';
 
-const INSTALLER_PATH = 'src/services/integrations/AntigravityCliHooksInstaller.ts';
-
-// These assertions lock in the REAL agy 1.2.1 hook contract (issue #4057).
-// The prior version of this file asserted the legacy Gemini-CLI event map
-// (BeforeTool/AfterTool/BeforeAgent/SessionStart) written into settings.json —
-// none of which agy actually fires — so it "passed" while recording zero
-// observations. Do not reintroduce those names.
-describe('AntigravityCliHooksInstaller - agy event map', () => {
-  // A Windows-style bun path: agy splits the command on spaces and keeps quotes,
-  // so the paths must come out bare and forward-slashed.
-  const config = buildAntigravityHooksConfig(String.raw`C:\bun\bun.exe`, '/plugin/worker-service.cjs') as Record<string, any>;
-  const claudeMem = config['claude-mem'];
-  const commandFor = (event: string): string => {
-    const [entry] = claudeMem[event];
-    return (entry.hooks ? entry.hooks[0] : entry).command;
-  };
-
-  it.each([
-    // SessionStart is the injectSteps startup context-injection point (issue #4911).
-    ['SessionStart', 'context'],
-    ['PreInvocation', 'session-init'],
-    ['PostToolUse', 'observation'],
-    ['PostInvocation', 'observation'],
-    ['Stop', 'summarize'],
-  ])('maps %s to %s through the antigravity-cli hook command', (event, internalEvent) => {
-    expect(commandFor(event)).toBe(`C:/bun/bun.exe /plugin/worker-service.cjs hook antigravity-cli ${internalEvent}`);
-  });
-
-  it('registers only the agy event names, none of the legacy Gemini-CLI ones', () => {
-    expect(Object.keys(claudeMem).sort()).toEqual(['PostInvocation', 'PostToolUse', 'PreInvocation', 'SessionStart', 'Stop']);
-  });
-
-  // agy reads a PreToolUse "allow" as auto-approval, so registering it skipped
-  // the permission prompt for every tool and recorded each call twice (#5078).
-  it('does not register PreToolUse', () => {
-    expect(claudeMem.PreToolUse).toBeUndefined();
-  });
-});
-
-// The files agy reads. Install writes under the real home directory, so these
-// external paths are pinned in the source rather than exercised.
-describe('AntigravityCliHooksInstaller - hooks.json target (not settings.json)', () => {
-  const src = readFileSync(INSTALLER_PATH, 'utf-8');
-
-  it('writes hooks to ~/.gemini/config/hooks.json (the file agy loads)', () => {
-    expect(src).toContain("path.join(GEMINI_CONFIG_DIR, 'config', 'hooks.json')");
-    expect(src).toContain('writeAntigravityHooksConfig');
-  });
-
-  it('still targets the shared ~/.gemini GEMINI.md context file', () => {
-    expect(src).toContain("path.join(GEMINI_CONFIG_DIR, 'GEMINI.md')");
-  });
-
-  it('dual-writes MCP config to both B0-confirmed candidate paths', () => {
-    expect(src).toContain("path.join(GEMINI_CONFIG_DIR, 'antigravity', 'mcp_config.json')");
-    expect(src).toContain("path.join(GEMINI_CONFIG_DIR, 'config', 'mcp_config.json')");
-  });
-
-  it('writes the rules/context placeholder to the plural, home-relative .agents/rules path', () => {
-    expect(src).toContain("path.join(homedir(), '.agents', 'rules', 'claude-mem-context.md')");
-  });
-});
-
-// Issue #4196: the pre-fix installer wrote top-level EVENT keys, wrapped every
-// event in a {matcher, hooks} group, tagged each handler with name:'claude-mem',
-// and used timeout:10000. agy's builtin `agy-customizations/docs/hooks.md`
-// (verified against 1.2.13) requires top-level HOOK names, grouped shape only
-// for PreToolUse/PostToolUse, flat handler arrays for the rest, and timeout in
-// seconds. These tests assert the real JSON shape (not source strings).
-describe('AntigravityCliHooksInstaller - agy hooks.json schema (issue #4196)', () => {
+describe('AntigravityCliHooksInstaller - agy hooks.json schema', () => {
   const BUN = '/usr/local/bin/bun';
   const WORKER = '/home/u/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs';
-  const config = buildAntigravityHooksConfig(BUN, WORKER) as Record<string, any>;
-  const claudeMem = config['claude-mem'];
+  const h = (event: string) => ({ type: 'command', command: `${BUN} ${WORKER} hook antigravity-cli ${event}`, timeout: 30 });
 
-  it('nests every event under the "claude-mem" hook name (not event names)', () => {
-    expect(Object.keys(config)).toEqual(['claude-mem']);
-    for (const event of ['SessionStart', 'PreInvocation', 'PostToolUse', 'PostInvocation', 'Stop']) {
-      expect(Array.isArray(claudeMem[event])).toBe(true);
-    }
+  it('writes the exact named hook shapes and event mappings', () => {
+    expect(buildAntigravityHooksConfig(BUN, WORKER)).toEqual({
+      'claude-mem': {
+        SessionStart: [h('context')],
+        PreInvocation: [h('session-init')],
+        PostToolUse: [{ matcher: '*', hooks: [h('observation')] }],
+        PostInvocation: [h('observation')],
+        Stop: [h('summarize')],
+      },
+    });
   });
 
-  it('uses the grouped (matcher + hooks) shape for PostToolUse', () => {
-    for (const event of ['PostToolUse']) {
-      const groups = claudeMem[event];
-      expect(groups).toHaveLength(1);
-      expect(groups[0].matcher).toBe('*');
-      expect(Array.isArray(groups[0].hooks)).toBe(true);
-      expect(groups[0].hooks[0].command).toContain('hook antigravity-cli');
-    }
-  });
-
-  it('uses flat handler arrays for SessionStart/PreInvocation/PostInvocation/Stop', () => {
-    for (const event of ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop']) {
-      const handlers = claudeMem[event];
-      expect(handlers).toHaveLength(1);
-      expect(handlers[0].command).toContain('hook antigravity-cli');
-      expect(handlers[0].matcher).toBeUndefined();
-      expect(handlers[0].hooks).toBeUndefined();
-    }
-  });
-
-  it('writes timeout in seconds (agy default 30), never the old 10000', () => {
-    const handlers = [
-      claudeMem.SessionStart[0],
-      claudeMem.PreInvocation[0],
-      claudeMem.PostToolUse[0].hooks[0],
-      claudeMem.PostInvocation[0],
-      claudeMem.Stop[0],
-    ];
-    for (const handler of handlers) {
-      expect(handler.timeout).toBe(30);
-      expect(handler.timeout).not.toBe(10000);
-      expect(handler.type).toBe('command');
-    }
-  });
-
-  it('keeps the hook name on the top-level key, not on individual handlers', () => {
-    expect(claudeMem.SessionStart[0].name).toBeUndefined();
-    expect(claudeMem.PostToolUse[0].hooks[0].name).toBeUndefined();
+  it('normalizes a Windows Bun path in the hook command', () => {
+    const config = buildAntigravityHooksConfig(String.raw`C:\bun\bun.exe`, WORKER) as Record<string, any>;
+    expect(config['claude-mem'].SessionStart[0].command).toBe(`C:/bun/bun.exe ${WORKER} hook antigravity-cli context`);
   });
 });
 
@@ -291,6 +191,23 @@ describe('antigravityCliAdapter - normalizeInput (protojson HookArgs)', () => {
     expect(result.sessionId).toBe('exec-9');
   });
 
+  it('falls back to process.cwd() when nothing provides a cwd', () => {
+    const savedCwd = process.env.GEMINI_CWD;
+    const savedProjectDir = process.env.GEMINI_PROJECT_DIR;
+    const savedClaudeDir = process.env.CLAUDE_PROJECT_DIR;
+    delete process.env.GEMINI_CWD;
+    delete process.env.GEMINI_PROJECT_DIR;
+    delete process.env.CLAUDE_PROJECT_DIR;
+    try {
+      const result = antigravityCliAdapter.normalizeInput({ common: { conversationId: 'c' } });
+      expect(result.cwd).toBe(process.cwd());
+    } finally {
+      if (savedCwd !== undefined) process.env.GEMINI_CWD = savedCwd;
+      if (savedProjectDir !== undefined) process.env.GEMINI_PROJECT_DIR = savedProjectDir;
+      if (savedClaudeDir !== undefined) process.env.CLAUDE_PROJECT_DIR = savedClaudeDir;
+    }
+  });
+
   it('maps preToolHookArgs.toolCall into toolName/toolInput and marks it pre-execution', () => {
     const result = antigravityCliAdapter.normalizeInput({
       common,
@@ -310,6 +227,15 @@ describe('antigravityCliAdapter - normalizeInput (protojson HookArgs)', () => {
     expect(result.toolResponse).toEqual({ result: 'total 0' });
   });
 
+  it('records a PostToolUse error from the error key', () => {
+    const result = antigravityCliAdapter.normalizeInput({
+      common,
+      postToolHookArgs: { toolCall: { name: 'Bash', args: { command: 'boom' } }, error: 'command failed', stepIdx: 4 },
+    });
+    expect(result.toolName).toBe('Bash');
+    expect(result.toolResponse).toEqual({ is_error: true, error: 'command failed' });
+  });
+
   it('records a postInvocation model turn as a synthetic provider tool call', () => {
     const result = antigravityCliAdapter.normalizeInput({
       common,
@@ -318,6 +244,15 @@ describe('antigravityCliAdapter - normalizeInput (protojson HookArgs)', () => {
     expect(result.toolName).toBe('AntigravityProvider');
     expect(result.toolInput).toEqual({ prompt: 'what does this do?' });
     expect(result.toolResponse).toEqual({ response: 'here you go', thinking: 'hmm' });
+  });
+
+  it('makes no observation for an invocation payload without a transcript (#5665)', () => {
+    const result = antigravityCliAdapter.normalizeInput({
+      common: { workspacePaths: ['/tmp'], conversationId: 'c' },
+      postInvocationHookArgs: { invocationNum: 1, initialNumSteps: 0 },
+    });
+    expect(result.toolName).toBeUndefined();
+    expect(result.toolResponse).toBeUndefined();
   });
 
   it('accepts a flattened payload (common merged with the inner args)', () => {
@@ -329,7 +264,7 @@ describe('antigravityCliAdapter - normalizeInput (protojson HookArgs)', () => {
     expect(result.sessionId).toBe('conv-1');
     expect(result.cwd).toBe('/tmp/ws');
     expect(result.toolName).toBe('read_file');
-    expect(result.toolResponse).toEqual({ _preExecution: true });
+    expect(result.toolResponse).toEqual({ status: 'completed' });
   });
 
   it('accepts proto snake_case field names as well as protojson camelCase', () => {
@@ -428,6 +363,40 @@ describe('antigravityCliAdapter - resolveHostEvent', () => {
     for (const junk of [null, undefined, 42, 'nope', []]) {
       expect(() => antigravityCliAdapter.resolveHostEvent!(junk)).not.toThrow();
     }
+  });
+
+  it('normalizes Antigravity CLI Stop event termination payload', () => {
+    const result = antigravityCliAdapter.normalizeInput({
+      conversationId: 'conv-999',
+      workspacePaths: ['/path/to/project'],
+      transcriptPath: '/path/to/transcript.jsonl',
+      terminationReason: 'model_stop',
+    });
+
+    expect(result.sessionId).toBe('conv-999');
+    expect(result.cwd).toBe('/path/to/project');
+    expect(result.transcriptPath).toBe('/path/to/transcript.jsonl');
+  });
+});
+
+describe('platform-source - antigravity-cli support', () => {
+  it('normalizes antigravity, agy, and antigravity-cli to antigravity-cli', async () => {
+    const { normalizePlatformSource, sortPlatformSources } = await import('../src/shared/platform-source.js');
+    expect(normalizePlatformSource('antigravity')).toBe('antigravity-cli');
+    expect(normalizePlatformSource('agy')).toBe('antigravity-cli');
+    expect(normalizePlatformSource('antigravity-cli')).toBe('antigravity-cli');
+    expect(normalizePlatformSource('ANTIGRAVITY')).toBe('antigravity-cli');
+
+    expect(normalizePlatformSource('Antigravity CLI')).toBe('antigravity-cli');
+
+    const sorted = sortPlatformSources(['cursor', 'antigravity-cli', 'codex', 'claude']);
+    expect(sorted).toEqual(['claude', 'codex', 'antigravity-cli', 'cursor']);
+  });
+
+  it('matches whole tokens only, so unrelated names are left alone', async () => {
+    const { normalizePlatformSource } = await import('../src/shared/platform-source.js');
+    expect(normalizePlatformSource('legacy-agy-tool')).toBe('legacy-agy-tool');
+    expect(normalizePlatformSource('agyle')).toBe('agyle');
   });
 });
 

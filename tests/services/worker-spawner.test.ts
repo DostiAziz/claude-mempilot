@@ -89,28 +89,6 @@ const { ensureWorkerStarted, getLastWorkerBootFailure } = await import('../../sr
 
 type TimedProbe = (port: number, timeout: number) => Promise<boolean>;
 
-async function modelBaseLivePidResult(
-  port: number,
-  waitForHealthImpl: TimedProbe,
-  waitForReadinessImpl: TimedProbe
-): Promise<'ready' | 'warming'> {
-  const healthy = await waitForHealthImpl(port, HOOK_TIMEOUTS.PORT_IN_USE_WAIT);
-  if (!healthy) return 'warming';
-  const ready = await waitForReadinessImpl(port, HOOK_TIMEOUTS.READINESS_WAIT);
-  return ready ? 'ready' : 'warming';
-}
-
-async function modelBaseSpawnResult(
-  port: number,
-  waitForHealthImpl: TimedProbe,
-  waitForReadinessImpl: TimedProbe
-): Promise<'ready' | 'warming'> {
-  const healthy = await waitForHealthImpl(port, HOOK_TIMEOUTS.POST_SPAWN_WAIT);
-  if (!healthy) return 'warming';
-  const ready = await waitForReadinessImpl(port, HOOK_TIMEOUTS.READINESS_WAIT);
-  return ready ? 'ready' : 'warming';
-}
-
 function resetMocks(): void {
   processManager.cleanStalePidFile.mockReset();
   processManager.cleanStalePidFile.mockReturnValue('dead');
@@ -140,11 +118,11 @@ function resetMocks(): void {
   // The spawner reads CLAUDE_MEM_DATA_DIR at call time, so point it at the
   // throwaway tree for every test (another suite file may have changed it).
   process.env.CLAUDE_MEM_DATA_DIR = TEST_DATA_DIR;
-  rmSync(join(TEST_DATA_DIR, 'CAPTURE_BROKEN'), { force: true });
+  rmSync(join(TEST_DATA_DIR, 'logs', 'runner-errors.log'), { force: true });
 }
 
 describe('ensureWorkerStarted startup readiness', () => {
-  it('returns ready for a live PID when base would have warmed after the old 3s gate', async () => {
+  it('waits for the full readiness budget for a live PID', async () => {
     resetMocks();
     const port = 39001;
     const becomesReadyOnlyAtReadinessBudget: TimedProbe = async (_port, timeout) =>
@@ -154,14 +132,8 @@ describe('ensureWorkerStarted startup readiness', () => {
     healthMonitor.waitForHealth.mockImplementation(becomesReadyOnlyAtReadinessBudget);
     healthMonitor.waitForReadiness.mockImplementation(becomesReadyOnlyAtReadinessBudget);
 
-    const baseResult = await modelBaseLivePidResult(
-      port,
-      becomesReadyOnlyAtReadinessBudget,
-      becomesReadyOnlyAtReadinessBudget
-    );
     const result = await ensureWorkerStarted(port, import.meta.filename);
 
-    expect(baseResult).toBe('warming');
     expect(result).toBe('ready');
     expect(healthMonitor.waitForHealth).not.toHaveBeenCalled();
     expect(healthMonitor.waitForReadiness).toHaveBeenCalledWith(port, HOOK_TIMEOUTS.READINESS_WAIT);
@@ -169,7 +141,7 @@ describe('ensureWorkerStarted startup readiness', () => {
     expect(processManager.touchPidFile).not.toHaveBeenCalled();
   });
 
-  it('returns ready after spawn when base would have warmed after the old 15s gate', async () => {
+  it('waits for the full readiness budget after spawn', async () => {
     resetMocks();
     const port = 39002;
     const becomesReadyOnlyAtReadinessBudget: TimedProbe = async (_port, timeout) =>
@@ -178,14 +150,8 @@ describe('ensureWorkerStarted startup readiness', () => {
     healthMonitor.waitForHealth.mockImplementation(becomesReadyOnlyAtReadinessBudget);
     healthMonitor.waitForReadiness.mockImplementation(becomesReadyOnlyAtReadinessBudget);
 
-    const baseResult = await modelBaseSpawnResult(
-      port,
-      becomesReadyOnlyAtReadinessBudget,
-      becomesReadyOnlyAtReadinessBudget
-    );
     const result = await ensureWorkerStarted(port, import.meta.filename);
 
-    expect(baseResult).toBe('warming');
     expect(result).toBe('ready');
     expect(healthMonitor.waitForHealth).toHaveBeenCalledWith(port, 1000);
     expect(healthMonitor.waitForReadiness).toHaveBeenCalledWith(port, HOOK_TIMEOUTS.READINESS_WAIT);
@@ -219,23 +185,25 @@ describe('ensureWorkerStarted startup readiness', () => {
     expect(healthMonitor.waitForHealth).toHaveBeenCalledWith(39004, 1000);
     expect(healthMonitor.waitForReadiness).toHaveBeenCalledWith(39004, HOOK_TIMEOUTS.READINESS_WAIT);
     expect(processManager.touchPidFile).not.toHaveBeenCalled();
-    // A worker we spawned that died after boot leaves a durable marker and a
-    // boot-failure event (#3557); no reproduced crash → the neutral category.
-    expect(existsSync(join(TEST_DATA_DIR, 'CAPTURE_BROKEN'))).toBe(true);
+    // A worker we spawned that died after boot leaves a runner-errors.log entry
+    // and a boot-failure event (#3557); no reproduced crash → the neutral
+    // category. No CAPTURE_BROKEN marker: nothing ever read it (#6631).
+    expect(readFileSync(join(TEST_DATA_DIR, 'logs', 'runner-errors.log'), 'utf-8')).toContain('[worker-spawner]');
+    expect(existsSync(join(TEST_DATA_DIR, 'CAPTURE_BROKEN'))).toBe(false);
     expect(cliTelemetry.captureCliEvent).toHaveBeenCalledWith(
       'worker_start_failed',
       expect.objectContaining({ outcome: 'dead', error_category: 'unreachable_after_boot' }),
     );
   });
 
-  it('records a reproduced boot crash in the marker and reports it as boot_crash', async () => {
+  it('records a reproduced boot crash in runner-errors.log and reports it as boot_crash', async () => {
     resetMocks();
     processManager.probeWorkerBootFailure.mockReturnValue('Error: Cannot find module "zod"');
 
     const result = await ensureWorkerStarted(39014, import.meta.filename);
 
     expect(result).toBe('dead');
-    const marker = readFileSync(join(TEST_DATA_DIR, 'CAPTURE_BROKEN'), 'utf-8');
+    const marker = readFileSync(join(TEST_DATA_DIR, 'logs', 'runner-errors.log'), 'utf-8');
     expect(marker).toContain('Cannot find module "zod"');
     expect(cliTelemetry.captureCliEvent).toHaveBeenCalledWith(
       'worker_start_failed',
@@ -255,7 +223,7 @@ describe('ensureWorkerStarted startup readiness', () => {
     expect(processManager.spawnDaemon).not.toHaveBeenCalled();
     expect(getLastWorkerBootFailure()).toContain('EACCES');
     expect(getLastWorkerBootFailure()).toContain('CLAUDE_MEM_WORKER_PORT');
-    const marker = readFileSync(join(TEST_DATA_DIR, 'CAPTURE_BROKEN'), 'utf-8');
+    const marker = readFileSync(join(TEST_DATA_DIR, 'logs', 'runner-errors.log'), 'utf-8');
     expect(marker).toContain('cannot be bound');
     expect(marker).toContain('EACCES');
     expect(cliTelemetry.captureCliEvent).toHaveBeenCalledWith(
@@ -285,7 +253,7 @@ describe('ensureWorkerStarted startup readiness', () => {
     // The spawn-lock holder owns the failure record; the loser must not
     // double-write it.
     expect(cliTelemetry.captureCliEvent).not.toHaveBeenCalled();
-    expect(existsSync(join(TEST_DATA_DIR, 'CAPTURE_BROKEN'))).toBe(false);
+    expect(existsSync(join(TEST_DATA_DIR, 'logs', 'runner-errors.log'))).toBe(false);
   });
 
   it('keeps unknown occupied ports on the short health path', async () => {
@@ -404,13 +372,13 @@ describe('ensureWorkerStarted startup readiness', () => {
   it('reports why the daemon launch failed and sends it as launch_failed', async () => {
     resetMocks();
     processManager.spawnDaemon.mockReturnValue(undefined);
-    processManager.getLastWorkerDaemonLaunchError.mockReturnValue('powershell.exe could not launch the worker: powershell Start-Process exited 1');
+    processManager.getLastWorkerDaemonLaunchError.mockReturnValue('C:\\bun\\bun.exe could not launch the worker: spawn ENOENT');
 
     expect(await ensureWorkerStarted(39008, import.meta.filename)).toBe('dead');
-    expect(getLastWorkerBootFailure()).toBe('powershell.exe could not launch the worker: powershell Start-Process exited 1');
-    const marker = readFileSync(join(TEST_DATA_DIR, 'CAPTURE_BROKEN'), 'utf-8');
+    expect(getLastWorkerBootFailure()).toBe('C:\\bun\\bun.exe could not launch the worker: spawn ENOENT');
+    const marker = readFileSync(join(TEST_DATA_DIR, 'logs', 'runner-errors.log'), 'utf-8');
     expect(marker).toContain('could not be launched');
-    expect(marker).toContain('Start-Process exited 1');
+    expect(marker).toContain('spawn ENOENT');
     expect(cliTelemetry.captureCliEvent).toHaveBeenCalledWith(
       'worker_start_failed',
       expect.objectContaining({ outcome: 'dead', error_category: 'launch_failed' }),

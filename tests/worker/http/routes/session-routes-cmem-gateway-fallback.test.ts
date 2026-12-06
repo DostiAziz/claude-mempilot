@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from 'bun:test';
 import codeMode from '../../../../plugin/modes/code.json';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
@@ -13,7 +13,7 @@ import * as realWorkerUtils from '../../../../src/shared/worker-utils.js';
  * The cmem.ai gateway path through the worker, end to end.
  *
  * The gateway classifies once and sends `{code, message, action, url,
- * request_id}` (plans/2026-08-16-observer-error-path.md §1.2). Each code has
+ * request_id}`. Each code has
  * one outcome here:
  *   - allowance_exhausted / key_invalid / subscription_inactive: the
  *     trial-expiry fallback. Memory moves to the Anthropic plan at once, and
@@ -86,8 +86,11 @@ import {
   recordQuotaExhausted,
   resetQuotaCooldownsForTesting,
 } from '../../../../src/shared/quota-cooldown.js';
-import { OBSERVER_HEALTH_FILENAME, readObserverHealth } from '../../../../src/shared/observer-health.js';
+import { CLAUDE_LOGIN_UNREADABLE_CODE, OBSERVER_HEALTH_FILENAME, readObserverHealth } from '../../../../src/shared/observer-health.js';
+import { RELAYED_TEXT_MAX_CHARS } from '../../../../src/shared/relayed-text.js';
 import { observerHealthWarning } from '../../../../src/services/context/ContextBuilder.js';
+import { setClaudeFallbackReadinessForTesting } from '../../../../src/shared/claude-fallback-readiness-override.js';
+import { PaidSendBudget } from '../../../../src/services/worker/paid-send-budget.js';
 import { PRO_FALLBACK_NOTICE_MARKER } from '../../../../src/shared/cmem-gateway.js';
 import { proTrialUrl } from '../../../../src/shared/pro-promo.js';
 import { clearDependencyStatus } from '../../../../src/shared/dependency-health.js';
@@ -103,9 +106,10 @@ const GATEWAY_BASE_URL = 'https://cmem.ai/api/inference/v1';
 const MODEL_CATALOGUE_URL = 'https://openrouter.ai/api/v1/models';
 const MEMORY_KEY = 'cm_pro_0123456789abcdef01234567';
 const ON_ANTHROPIC_PLAN = 'Memory is using your Anthropic plan for now.';
+const ON_REGULAR_PROVIDER = 'Memory uses your configured local provider when available';
 const QUOTA_FALLBACK_SKIPPED = 'claude-mem skips it as your quota fallback until it answers again';
 
-/** The gateway's own copy (plans/2026-08-16-observer-error-path.md §1.2). */
+/** The gateway's own copy. */
 const GATEWAY = {
   allowance_exhausted: {
     status: 402,
@@ -162,6 +166,7 @@ const ENV_KEYS = [
   'CLAUDE_MEM_PRO_FALLBACK_URL',
   'CLAUDE_MEM_GEMINI_API_KEY',
   'CMEM_PRO_ORIGIN',
+  'CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER',
   'OPENROUTER_BASE_URL',
   'CLAUDE_MEM_LLM_TIMEOUT_MS',
   'CLAUDE_MEM_OBSERVE_BARE_PROMPTS',
@@ -233,7 +238,12 @@ interface Harness {
   routes: SessionRoutes;
   sessions: Map<number, ActiveSession>;
   claudeAgent: { startSession: ReturnType<typeof mock> };
+  geminiAgent: { startSession: ReturnType<typeof mock> };
   completionHandler: { finalizeSession: ReturnType<typeof mock> };
+  /** Each quota/auth discard, with the batch's paid-send budget as it stood at that moment. */
+  discards: Array<{ sessionDbId: number; paidSendBudget?: { batchHeadMessageId: number; spentPaidSends: number } }>;
+  /** A new captured event after a discard: the session has live work again. */
+  captureFreshWork: (sessionDbId: number) => void;
 }
 
 let harness: Harness | null = null;
@@ -247,18 +257,40 @@ function makeHarness(
   openRouterAgentOverride?: { startSession: ReturnType<typeof mock> },
 ): Harness {
   const sessions = new Map(sessionIds.map(id => [id, makeSession(id)] as const));
+  // Every session starts with live work buffered. A quota/auth failure
+  // discards it (SessionManager.discardBufferedWork); only a fresh capture
+  // gives the session work again.
+  const discardedSessionIds = new Set<number>();
+  const discards: Harness['discards'] = [];
   const messageBuffer = {
-    getPendingCount: mock(() => 1),
+    getPendingCount: mock((id: number) => (discardedSessionIds.has(id) ? 0 : 1)),
     peekTypes: mock(() => [] as Array<{ message_type: string; tool_name?: string }>),
   };
   const sessionManager = {
     getSession: mock((id: number) => sessions.get(id)),
     getMessageBuffer: mock(() => messageBuffer),
     removeSessionImmediate: mock(() => {}),
+    resetProcessingToPending: mock((id: number) => {
+      const current = sessions.get(id);
+      if (current) current.claimedMessageIds = [];
+      return 1;
+    }),
+    discardBufferedWork: mock((id: number) => {
+      const budget = sessions.get(id)?.paidSendBudget;
+      discards.push({
+        sessionDbId: id,
+        paidSendBudget: budget && { batchHeadMessageId: budget.batchHeadMessageId, spentPaidSends: budget.spentPaidSends },
+      });
+      discardedSessionIds.add(id);
+      const claimingSession = sessions.get(id);
+      if (claimingSession) claimingSession.claimedMessageIds = [];
+      return 1;
+    }),
     // With nothing queued, the separate init query settles every run
     // (CLAUDE_MEM_OBSERVE_BARE_PROMPTS=true). A queued observation is claimed
     // the way SessionManager claims it, then handed to the generator.
     getMessageIterator: async function* (sessionDbId: number) {
+      if (discardedSessionIds.has(sessionDbId)) return;
       const claimingSession = sessions.get(sessionDbId);
       for (const message of queuedObservations) {
         if (claimingSession) claimingSession.claimedMessageIds = [message.id as number];
@@ -284,7 +316,15 @@ function makeHarness(
     {} as any, // workerService
     completionHandler as any,
   );
-  harness = { routes, sessions, claudeAgent, completionHandler };
+  harness = {
+    routes,
+    sessions,
+    claudeAgent,
+    geminiAgent,
+    completionHandler,
+    discards,
+    captureFreshWork: id => { discardedSessionIds.delete(id); },
+  };
   return harness;
 }
 
@@ -357,7 +397,9 @@ guardSharedQuotaCooldownSingleton('session-routes-cmem-gateway-fallback.test.ts'
 guardSharedProcessRegistrySingleton('session-routes-cmem-gateway-fallback.test.ts');
 
 describe('SessionRoutes — cmem gateway integrity', () => {
+  let previousReadiness: ReturnType<typeof setClaudeFallbackReadinessForTesting>;
   beforeEach(() => {
+    previousReadiness = setClaudeFallbackReadinessForTesting(() => false);
     savedEnv = {};
     for (const key of ENV_KEYS) {
       savedEnv[key] = process.env[key];
@@ -407,18 +449,22 @@ describe('SessionRoutes — cmem gateway integrity', () => {
   });
 
   afterEach(async () => {
+    setClaudeFallbackReadinessForTesting(previousReadiness);
     // End everything this test started — held gateway answers, running Claude
     // generators, and any resume the routes scheduled on their own — before
     // restoring state, so nothing books into the next test.
     respond = async () => gatewayRejection('bad_request');
     releaseHeldResponses();
-    for (let round = 0; round < 10; round++) {
-      claudeRuns.splice(0).forEach(finish => finish());
+    for (let round = 0, idleRounds = 0; round < 10 && idleRounds < 2; round++) {
+      const finishing = claudeRuns.splice(0);
+      finishing.forEach(finish => finish());
       const running = [...(harness?.sessions.values() ?? [])]
         .map(s => s.generatorPromise)
         .filter((pending): pending is Promise<void> => pending !== null);
       await Promise.allSettled(running);
       await new Promise(resolve => setTimeout(resolve, 5));
+      idleRounds = finishing.length === 0 && running.length === 0 && claudeRuns.length === 0
+        ? idleRounds + 1 : 0;
     }
     harness = null;
     while (registeredIds.length > 0) registry.unregister(registeredIds.pop()!);
@@ -477,17 +523,29 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       },
     );
 
-    it.each(['allowance_exhausted', 'subscription_inactive'] as const)(
-      '%s resumes the buffered work on claude at once, without waiting for another capture',
+    it.each(['key_invalid', 'subscription_inactive'] as const)(
+      '%s discards the buffered work instead of replaying it on claude; the next capture starts there',
       async (code) => {
         const id = 920007;
         seedSettings();
         respond = async () => gatewayRejection(code);
-        const { routes, claudeAgent } = makeHarness([id]);
+        const { routes, claudeAgent, discards, captureFreshWork } = makeHarness([id]);
 
         await routes.ensureGeneratorRunning(id, 'observation');
-        await waitFor(() => claudeAgent.startSession.mock.calls.length === 1, 'the resume on claude');
+        await settle(id);
+        // The fallback's zero-delay resume has had its tick (as in the
+        // daily-limit case below) and found nothing to resume.
+        await new Promise(resolve => setTimeout(resolve, 50));
 
+        // The refused work is gone: no provider is ever paid for it later.
+        expect(discards.map(d => d.sessionDbId)).toEqual([id]);
+        expect(claudeAgent.startSession).not.toHaveBeenCalled();
+        expect(gatewayRequests()).toHaveLength(1);
+
+        // A fresh capture is admitted, on the Anthropic plan the marker points at.
+        captureFreshWork(id);
+        await routes.ensureGeneratorRunning(id, 'observation');
+        expect(claudeAgent.startSession).toHaveBeenCalledTimes(1);
         expect(session(id).currentProvider).toBe('claude');
         expect(gatewayRequests()).toHaveLength(1);
       },
@@ -512,7 +570,7 @@ describe('SessionRoutes — cmem gateway integrity', () => {
         const first = (await contextHandler.execute(hookInput)).hookSpecificOutput?.additionalContext ?? '';
         expect(first).toContain(GATEWAY[code].message);
         expect(first).toContain(GATEWAY[code].action);
-        expect(first).toContain(ON_ANTHROPIC_PLAN);
+        expect(first).toContain(code === 'allowance_exhausted' ? ON_REGULAR_PROVIDER : ON_ANTHROPIC_PLAN);
         expect(first).toContain(GATEWAY[code].url);
         expect(first).not.toContain('free trial');
         expect(first).toContain('context from worker');
@@ -637,10 +695,10 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       const id = 920009;
       seedSettings();
       respond = async () => new Response('<html>Access denied</html>', { status, headers: { 'content-type': 'text/html' } });
-      const { routes, claudeAgent } = makeHarness([id]);
+      const { routes, claudeAgent, discards, captureFreshWork } = makeHarness([id]);
 
       await routes.ensureGeneratorRunning(id, 'observation');
-      await waitFor(() => claudeAgent.startSession.mock.calls.length === 1, 'the resume on claude');
+      await settle(id);
 
       // Refused by the gateway, so memory moves to the Anthropic plan — an
       // auth cooldown here would leave it on neither the gateway nor Claude.
@@ -648,7 +706,15 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       expect(persistedFallbackAt()).not.toBe('');
       expect(getQuotaCooldown('openrouter')).toBeNull();
       expect(readObserverHealth()?.consecutiveFailures ?? 0).toBe(0);
+      // The refused work itself is discarded, never replayed on Claude.
+      expect(discards.map(d => d.sessionDbId)).toEqual([id]);
+      expect(claudeAgent.startSession).not.toHaveBeenCalled();
+
+      captureFreshWork(id);
+      await routes.ensureGeneratorRunning(id, 'observation');
+      expect(claudeAgent.startSession).toHaveBeenCalledTimes(1);
       expect(session(id).currentProvider).toBe('claude');
+      expect(gatewayRequests()).toHaveLength(1);
     });
 
     it('falls back when settings.json is flat but also carries a Claude Code env block', async () => {
@@ -663,10 +729,10 @@ describe('SessionRoutes — cmem gateway integrity', () => {
         env: claudeCodeEnv,
       }, null, 2), 'utf-8');
       respond = async () => gatewayRejection('subscription_inactive');
-      const { routes, claudeAgent } = makeHarness([id]);
+      const { routes, claudeAgent, captureFreshWork } = makeHarness([id]);
 
       await routes.ensureGeneratorRunning(id, 'observation');
-      await waitFor(() => claudeAgent.startSession.mock.calls.length === 1, 'the resume on claude');
+      await settle(id);
 
       // The marker is at the root, where dispatch reads it; Claude Code's block
       // is untouched.
@@ -674,6 +740,11 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       expect(persisted.CLAUDE_MEM_PRO_FALLBACK_AT).not.toBe('');
       expect(persisted.env).toEqual(claudeCodeEnv);
       expect(gatewayRequests()).toHaveLength(1);
+
+      // Dispatch reads that root marker: the next capture starts on Claude.
+      captureFreshWork(id);
+      await routes.ensureGeneratorRunning(id, 'observation');
+      expect(claudeAgent.startSession).toHaveBeenCalledTimes(1);
       expect(session(id).currentProvider).toBe('claude');
     });
 
@@ -751,11 +822,13 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       respond = async () => new Response(JSON.stringify({ error: { message: 'User not found.', code: 401 } }), { status: 401 });
       const telemetrySpy = spyOn(telemetryBuffer, 'record');
       try {
-        const { routes } = makeHarness([id]);
+        const { routes, discards, captureFreshWork } = makeHarness([id]);
         const openRouterRequests = () => requests.filter(request => request.url.startsWith('https://openrouter.ai/'));
 
         await routes.ensureGeneratorRunning(id, 'observation');
         await settle(id);
+        // The refused work is discarded, not kept for a later login.
+        expect(discards.map(d => d.sessionDbId)).toEqual([id]);
 
         // Not the cmem gateway, so never the fallback.
         expect(persistedFallbackAt()).toBe('');
@@ -774,9 +847,12 @@ describe('SessionRoutes — cmem gateway integrity', () => {
         // — and it is an auth cooldown, never presented as a quota one.
         expect(getQuotaCooldown('openrouter')).not.toBeNull();
         expect(readObserverHealth()?.quotaCooldown ?? null).toBeNull();
+        captureFreshWork(id);
         await routes.ensureGeneratorRunning(id, 'observation');
         await settle(id);
         expect(openRouterRequests()).toHaveLength(1);
+        // Withheld fresh work is skipped too, never held for the cooldown's end.
+        expect(discards.map(d => d.sessionDbId)).toEqual([id, id]);
 
         const aborted = telemetrySpy.mock.calls.find(([event, sessionId, props]) =>
           event === 'session_compressed' && sessionId === id && (props as { outcome?: string })?.outcome === 'aborted');
@@ -865,11 +941,12 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       respond = async () => new Response(JSON.stringify({
         error: { message: 'Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day', code: 429 },
       }), { status: 429 });
-      const { routes } = makeHarness([id]);
+      const { routes, discards, captureFreshWork } = makeHarness([id]);
       const openRouterRequests = () => requests.filter(request => request.url.startsWith('https://openrouter.ai/'));
 
       await routes.ensureGeneratorRunning(id, 'observation');
       await settle(id);
+      expect(discards.map(d => d.sessionDbId)).toEqual([id]);
 
       // The limit names a day, so it lasts until the daily reset: no in-place
       // retries, and the full quota cooldown rather than the short throttle
@@ -882,6 +959,8 @@ describe('SessionRoutes — cmem gateway integrity', () => {
 
       // Nothing resumes on its own and the next capture is withheld by the breaker.
       await new Promise(resolve => setTimeout(resolve, 50));
+      expect(openRouterRequests()).toHaveLength(1);
+      captureFreshWork(id);
       await routes.ensureGeneratorRunning(id, 'observation');
       await settle(id);
       expect(openRouterRequests()).toHaveLength(1);
@@ -900,15 +979,28 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       const { routes } = makeHarness([id]);
       const openRouterRequests = () => requests.filter(request => request.url.startsWith('https://openrouter.ai/'));
 
-      await routes.ensureGeneratorRunning(id, 'observation');
-      await settle(id);
+      jest.useFakeTimers();
+      try {
+        await routes.ensureGeneratorRunning(id, 'observation');
+        let settled = false;
+        const pending = settle(id).finally(() => { settled = true; });
+        const deadline = process.hrtime.bigint() + 4_000_000_000n;
+        while (!settled && process.hrtime.bigint() < deadline) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          if (openRouterRequests().length > 0) jest.advanceTimersByTime(100);
+        }
+        expect(settled).toBe(true);
+        await pending;
 
-      expect(openRouterRequests()).toHaveLength(3);
-      const cooldown = getQuotaCooldown('openrouter');
-      expect(cooldown?.window).toBe('rate_limit');
-      expect(readObserverHealth()?.lastErrorKind).toBe('rate_limit');
-      // A minute's throttle is not held for half an hour.
-      expect(isQuotaCooldownActive('openrouter', cooldown!.armedAtMs + RATE_LIMIT_RECHECK_COOLDOWN_MS + 1)).toBe(false);
+        expect(openRouterRequests()).toHaveLength(3);
+        const cooldown = getQuotaCooldown('openrouter');
+        expect(cooldown?.window).toBe('rate_limit');
+        expect(readObserverHealth()?.lastErrorKind).toBe('rate_limit');
+        // A minute's throttle is not held for half an hour.
+        expect(isQuotaCooldownActive('openrouter', cooldown!.armedAtMs + RATE_LIMIT_RECHECK_COOLDOWN_MS + 1)).toBe(false);
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('caps consecutive Retry-After resumes, then arms the breaker', async () => {
@@ -981,7 +1073,7 @@ describe('SessionRoutes — cmem gateway integrity', () => {
     it('is booked as a refused credential with the /login remedy, shown at the next SessionStart', async () => {
       const id = 924001;
       seedSettings({ CLAUDE_MEM_PROVIDER: 'claude' });
-      const { routes, claudeAgent, completionHandler } = makeHarness([id]);
+      const { routes, claudeAgent, completionHandler, discards } = makeHarness([id]);
       claudeAgent.startSession.mockImplementationOnce(answerSignedOut);
 
       await routes.ensureGeneratorRunning(id, 'observation');
@@ -992,12 +1084,51 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       expect(health?.lastErrorProvider).toBe('claude');
       expect(health?.lastErrorKind).toBe('auth_invalid');
       expect(health?.lastErrorAction).toContain('/login');
-      // Paused, not finalized: the batch waits for the re-login.
+      // The session stays for fresh activity, but the refused batch is
+      // discarded: a re-login never replays it.
       expect(completionHandler.finalizeSession).not.toHaveBeenCalled();
+      expect(discards.map(d => d.sessionDbId)).toEqual([id]);
+      expect(session(id).pausedReason).toBe('auth');
 
-      // Shown at once, with the /login remedy: a restart cannot sign the CLI in.
+      // Shown at once, with the /login remedy first: a restart cannot sign the
+      // CLI in. The credential-store check is second, for a worker that cannot
+      // read a credential that exists (#5250).
       const notice = observerHealthWarning();
       expect(notice).toContain('What to do: Run /login in Claude Code');
+      expect(notice).toContain('If you are already signed in, check the worker log for OAUTH credential-store lookup errors');
+      expect(notice).toContain('credentials have been refused');
+      expect(notice).not.toContain('npx claude-mem restart');
+    });
+
+    it('when claude-mem could not read the login, says so and names the item instead of sending the user to /login (#6319)', async () => {
+      const id = 924006;
+      const reason = 'The credential store holds no Claude Code login (no claudeAiOauth entry) (macOS keychain service "Claude Code-credentials", account=finn); No credentials file at ~/.claude/.credentials.json';
+      seedSettings({ CLAUDE_MEM_PROVIDER: 'claude' });
+      const { routes, claudeAgent, discards } = makeHarness([id]);
+      claudeAgent.startSession.mockImplementationOnce((s: ActiveSession) => {
+        // What ClaudeProvider keeps on the run when the spawn found no usable login.
+        s.unusableClaudeLoginReason = reason;
+        return answerSignedOut(s);
+      });
+      await routes.ensureGeneratorRunning(id, 'observation');
+      await settle(id);
+
+      const health = readObserverHealth();
+      expect(health?.lastErrorKind).toBe('auth_invalid');
+      expect(health?.lastErrorCode).toBe(CLAUDE_LOGIN_UNREADABLE_CODE);
+      expect(discards.map(d => d.sessionDbId)).toEqual([id]);
+      // The remedy is relayed whole, never cut at the relay bound.
+      expect(Array.from(health?.lastErrorAction ?? '').length).toBeLessThanOrEqual(RELAYED_TEXT_MAX_CHARS);
+
+      const notice = observerHealthWarning();
+      expect(notice).toContain('claude-mem could not read your Claude Code login');
+      expect(notice).toContain('service "Claude Code-credentials", account=finn');
+      expect(notice).toContain('claude auth status');
+      expect(notice).toContain('CLAUDE_SECURESTORAGE_CONFIG_DIR');
+      expect(notice).toContain('`claude setup-token`');
+      expect(notice).toContain('~/.claude-mem/.env as CLAUDE_CODE_OAUTH_TOKEN');
+      expect(notice).not.toContain('credentials have been refused');
+      expect(notice).not.toContain('Run /login in Claude Code');
       expect(notice).not.toContain('npx claude-mem restart');
     });
 
@@ -1063,6 +1194,7 @@ describe('SessionRoutes — cmem gateway integrity', () => {
 
   describe('the single gateway re-probe after the fallback window', () => {
     it('admits exactly one of N concurrent sessions to the gateway; its failure re-arms the marker once', async () => {
+      setClaudeFallbackReadinessForTesting(() => true);
       const ids = [921001, 921002, 921003, 921004, 921005];
       const elapsed = elapsedFallbackAt();
       seedSettings({ CLAUDE_MEM_PRO_FALLBACK_AT: elapsed });
@@ -1236,13 +1368,13 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       expect(sent[0].body).toContain('<what_happened>Read</what_happened>');
     }
 
-    it.each(['allowance_exhausted', 'key_invalid', 'subscription_inactive'] as const)(
+    it.each(['key_invalid', 'subscription_inactive'] as const)(
       '%s on that first request records the same fallback, books no outage, and spends none of the batch\'s paid sends',
       async (code) => {
         const id = 926001;
         seedSettings();
         respond = async () => gatewayRejection(code);
-        const { routes, completionHandler } = makeHarness([id]);
+        const { routes, completionHandler, discards } = makeHarness([id]);
 
         await routes.ensureGeneratorRunning(id, 'observation');
         await settle(id);
@@ -1261,59 +1393,57 @@ describe('SessionRoutes — cmem gateway integrity', () => {
         expect(readObserverHealth()?.quotaCooldown ?? null).toBeNull();
         expect(completionHandler.finalizeSession).not.toHaveBeenCalled();
 
-        // The refusal did no paid work, so the claimed batch keeps its whole
-        // allowance for the provider that takes it over.
-        expect(session(id).paidSendBudget?.batchHeadMessageId).toBe(FIRST_OBSERVATION.id);
-        expect(session(id).paidSendBudget?.spentPaidSends).toBe(0);
+        // The refusal did no paid work on the claimed batch, and the batch is
+        // discarded with its budget: no provider takes it over.
+        expect(discards).toHaveLength(1);
+        expect(discards[0].paidSendBudget?.batchHeadMessageId).toBe(FIRST_OBSERVATION.id);
+        expect(discards[0].paidSendBudget?.spentPaidSends).toBe(0);
+        expect(session(id).paidSendBudget).toBeUndefined();
+        expect(session(id).claimedMessageIds).toEqual([]);
       },
     );
 
-    it.each(['allowance_exhausted', 'subscription_inactive'] as const)(
-      '%s on that first request resumes the claimed work on claude at once',
-      async (code) => {
-        const id = 926002;
-        seedSettings();
-        respond = async () => gatewayRejection(code);
-        const { routes, claudeAgent } = makeHarness([id]);
-
-        await routes.ensureGeneratorRunning(id, 'observation');
-        await waitFor(() => claudeAgent.startSession.mock.calls.length === 1, 'the resume on claude');
-
-        expect(session(id).currentProvider).toBe('claude');
-        expectPromptAndObservationInOneRequest(gatewayRequests());
-      },
-    );
-
-    it('the re-probe after the fallback window still admits exactly one of N sessions; its failure re-arms the marker once', async () => {
-      const ids = [926101, 926102, 926103, 926104, 926105];
-      const elapsed = elapsedFallbackAt();
-      seedSettings({ CLAUDE_MEM_PRO_FALLBACK_AT: elapsed });
-      const held = new Promise<void>(resolve => { releaseHeldResponses = resolve; });
-      respond = async () => {
-        await held;
-        return gatewayRejection('allowance_exhausted');
-      };
-      const { routes, claudeAgent } = makeHarness(ids);
-
-      await Promise.all(ids.map(id => routes.ensureGeneratorRunning(id, 'observation')));
-
-      const probing = ids.filter(id => session(id).currentProvider === 'openrouter');
-      expect(probing).toHaveLength(1);
-      expect(claudeAgent.startSession).toHaveBeenCalledTimes(ids.length - 1);
-
-      const probe = session(probing[0]).generatorPromise;
-      releaseHeldResponses();
-      await probe;
-      await new Promise(resolve => setTimeout(resolve, 0));
-
+    it('hands a live zero-spend batch to the configured provider on a typed credit refusal', async () => {
+      const id = 926002;
+      seedSettings({ CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: 'gemini', CLAUDE_MEM_GEMINI_API_KEY: 'test-key' });
+      respond = async () => gatewayRejection('allowance_exhausted');
+      const { routes, geminiAgent, claudeAgent, discards } = makeHarness([id]);
+      // Hold the fallback run so the live session can be inspected on admission.
+      geminiAgent.startSession.mockImplementation(() => new Promise<void>(resolve => claudeRuns.push(resolve)));
+      await routes.ensureGeneratorRunning(id, 'observation');
+      await waitFor(() => geminiAgent.startSession.mock.calls.length === 1, 'the local handoff');
       expectPromptAndObservationInOneRequest(gatewayRequests());
-      expect(fallbackRecordings()).toBe(1);
-      expect(Date.parse(persistedFallbackAt())).toBeGreaterThan(Date.parse(elapsed));
-
-      const next = selectProviderForGenerator();
-      releaseCmemGatewayProbe(next.gatewayProbeClaimId);
-      expect(next.provider).toBe('claude');
+      expect(session(id).paidSendBudget?.batchHeadMessageId).toBe(FIRST_OBSERVATION.id);
+      expect(session(id).paidSendBudget?.spentPaidSends).toBe(0);
+      expect(session(id).currentProvider).toBe('gemini');
+      expect(discards).toEqual([]);
+      expect(claudeAgent.startSession).not.toHaveBeenCalled();
     });
+
+    it.each(['off', 'unavailable', 'already-sent'] as const)(
+      'pauses without replay or a new paid send when the fallback is %s', async mode => {
+        const id = 926003;
+        seedSettings({ CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: mode === 'off' ? 'off' : 'claude' });
+        setClaudeFallbackReadinessForTesting(() => mode !== 'unavailable');
+        respond = async () => gatewayRejection('allowance_exhausted');
+        const { routes, claudeAgent, discards, captureFreshWork } = makeHarness([id]);
+        if (mode === 'already-sent') {
+          session(id).paidSendBudget = new PaidSendBudget(FIRST_OBSERVATION.id);
+          session(id).paidSendBudget!.recordPaidSend();
+        }
+        await routes.ensureGeneratorRunning(id, 'observation');
+        await settle(id);
+        expect(discards).toHaveLength(1);
+        expect(gatewayRequests()).toHaveLength(1);
+        expect(claudeAgent.startSession).not.toHaveBeenCalled();
+        await routes.ensureGeneratorRunning(id, 'periodic');
+        expect(claudeAgent.startSession).not.toHaveBeenCalled();
+        captureFreshWork(id);
+        await routes.ensureGeneratorRunning(id, 'observation');
+        expect(claudeAgent.startSession.mock.calls.length).toBe(mode === 'already-sent' ? 1 : 0);
+        expect(gatewayRequests()).toHaveLength(1);
+      },
+    );
 
     it('a refused non-gateway credential is still booked once, with its detail, and cooled down', async () => {
       const id = 926201;
@@ -1323,11 +1453,12 @@ describe('SessionRoutes — cmem gateway integrity', () => {
         CLAUDE_MEM_OPENROUTER_API_KEY: 'sk-or-v1-revoked-test-key',
       });
       respond = async () => new Response(JSON.stringify({ error: { message: 'User not found.', code: 401 } }), { status: 401 });
-      const { routes } = makeHarness([id]);
+      const { routes, discards, captureFreshWork } = makeHarness([id]);
       const openRouterRequests = () => requests.filter(request => request.url.startsWith('https://openrouter.ai/'));
 
       await routes.ensureGeneratorRunning(id, 'observation');
       await settle(id);
+      expect(discards.map(d => d.sessionDbId)).toEqual([id]);
 
       expect(persistedFallbackAt()).toBe('');
       expectPromptAndObservationInOneRequest(openRouterRequests());
@@ -1337,6 +1468,7 @@ describe('SessionRoutes — cmem gateway integrity', () => {
       expect(getQuotaCooldown('openrouter')).not.toBeNull();
 
       // The cooldown holds: the next captured event does not buy the same refusal.
+      captureFreshWork(id);
       await routes.ensureGeneratorRunning(id, 'observation');
       await settle(id);
       expect(openRouterRequests()).toHaveLength(1);

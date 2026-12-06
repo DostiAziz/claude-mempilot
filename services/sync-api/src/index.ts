@@ -1,12 +1,20 @@
 /**
  * sync-api — protocol-v2 hub on a long-running HTTP + WebSocket process.
- * Routes and shapes match workers/sync-hub. Storage is Postgres.
+ * Routes and shapes match services/sync-hub. Storage is Postgres.
  */
+import { createHash, timingSafeEqual } from "node:crypto";
 import postgres from "postgres";
-import { authenticateRequest, errorResponse, json } from "./auth";
+import {
+	authenticateRequest,
+	defaultAuthDependencies,
+	errorResponse,
+	json,
+	type AuthDependencies,
+} from "./auth";
 import type { SyncApiEnv } from "./env";
 import { formatHostForUrl, loadEnv } from "./env";
 import { startForwardProxy } from "./forward";
+import { MAX_PUSH_BODY_BYTES } from "./limits";
 import {
 	decimalAtLeast,
 	drainProjection,
@@ -14,7 +22,7 @@ import {
 	REPAIR_DRAIN_MAX_PAGES,
 } from "./projection";
 import { applyMigrations } from "./schema";
-import { SocketRegistry, type RegisteredSocket } from "./sockets";
+import { AUTH_EXPIRED_CLOSE_CODE, SocketRegistry, type RegisteredSocket } from "./sockets";
 import {
 	DEFAULT_USER_TURN_MAX_WAIT_MS,
 	DEVICE_LIMIT_ERROR,
@@ -22,11 +30,11 @@ import {
 	INVALID_OPS_PREFIX,
 	PROJECTION_ERROR_PREFIX,
 	type PushOp,
+	type RepairRequest,
 } from "./store";
 import { CLIENT_CLOSED_REQUEST_ERROR, SYNC_HUB_BUSY_ERROR } from "./user-queue";
 
 const MAX_OPS_PER_PUSH = 500;
-const MAX_PUSH_BODY_BYTES = 8_000_000;
 const CANONICAL_DECIMAL = /^(?:0|[1-9][0-9]*)$/;
 const STORE_RETRY_AFTER_SECONDS = "5";
 const encoder = new TextEncoder();
@@ -114,9 +122,18 @@ function parseBoundedPositiveInteger(raw: string, maximum: number): number | nul
 	return value;
 }
 
-function hasInternalCredential(request: Request, env: SyncApiEnv): boolean {
+export function hasInternalCredential(request: Request, env: SyncApiEnv): boolean {
 	const secret = env.CMEM_INTERNAL_PROJECTOR_SECRET ?? "";
-	return secret.length > 0 && request.headers.get("Authorization") === `Bearer ${secret}`;
+	if (secret.length === 0) return false;
+	const header = request.headers.get("Authorization");
+	if (header === null) return false;
+	// The header is attacker-controlled and gates the projection-write surface,
+	// so the comparison must not leak the secret through timing. Comparing
+	// SHA-256 digests keeps the lengths uniform for timingSafeEqual, the same
+	// shape src/server/auth/api-key-hash.ts uses for API keys.
+	const provided = createHash("sha256").update(header).digest();
+	const expected = createHash("sha256").update(`Bearer ${secret}`).digest();
+	return timingSafeEqual(provided, expected);
 }
 
 function exactKeys(record: Record<string, unknown>, expected: string[]): boolean {
@@ -145,7 +162,10 @@ export interface SyncApiApp {
 interface SocketData {
 	userId: string;
 	deviceId: string;
+	/** Expiry of the verdict that authorized the upgrade (epoch ms). */
+	authExpiresAtMs: number;
 	registered: RegisteredSocket | null;
+	timer: ReturnType<typeof setTimeout> | null;
 }
 
 async function handlePushOps(
@@ -187,7 +207,7 @@ async function handlePushOps(
 		if ("refused" in result) {
 			return errorResponse(result.error === DEVICE_LIMIT_ERROR ? 409 : 400, result.error);
 		}
-		const projection = await drainProjection(app.env, app.store, userId, result.head_seq);
+		const projection = await drainProjection(app.env, app.store, userId, result.head_seq, { clientSignal: request.signal });
 		if (projection.ok && decimalAtLeast(projection.projectedSeq, result.head_seq)) {
 			return json(200, { ...result, projected_seq: projection.projectedSeq });
 		}
@@ -200,16 +220,45 @@ async function handlePushOps(
 				projected_seq: projection.projectedSeq,
 			});
 		}
-		return json(projection.httpStatus, {
+		const failure = json(projection.httpStatus, {
 			error: projection.error,
 			durable: true,
 			retryable: projection.retryable,
 			head_seq: result.head_seq,
 			projected_seq: projection.projectedSeq,
 		});
+		if (projection.retryAfterSeconds !== undefined) {
+			failure.headers.set("Retry-After", String(projection.retryAfterSeconds));
+		}
+		return failure;
 	} catch (e) {
 		return mapHubError(e);
 	}
+}
+
+/** Narrow origin repair protocol. Preview reads never touch cursors/devices. */
+async function handleOriginRepair(request: Request, app: { env: SyncApiEnv; store: HubStore },
+	userId: string, deviceId: string, deviceName: string | null, preview: boolean): Promise<Response> {
+	const raw = await request.text();
+	if (encoder.encode(raw).length > 520_000) return errorResponse(413, "repair request too large");
+	let body: Record<string, unknown>;
+	try { body = JSON.parse(raw); } catch { return errorResponse(400, "invalid repair JSON"); }
+	if (!body || typeof body !== "object" || Array.isArray(body)) return errorResponse(400, "invalid repair request");
+	try {
+		if (preview) {
+			if (!exactKeys(body, ["entity_id"]) || typeof body.entity_id !== "string") return errorResponse(400, "expected entity_id");
+			return json(200, await app.store.getRepairHead(userId, deviceId, body.entity_id));
+		}
+		if (!exactKeys(body, ["expected_epoch", "expected_head", "op", "repair_id"])) return errorResponse(400, "invalid repair fields");
+		const result = await app.store.repairContent(userId, deviceId, body as unknown as RepairRequest, deviceName, request.signal);
+		if ("refused" in result) return errorResponse(result.error.includes("repair_origin_required") ? 403 : 409, result.error);
+		const projection = await drainProjection(app.env, app.store, userId, result.head_seq);
+		if (projection.ok) {
+			const state = await app.store.getRepairHead(userId, deviceId, JSON.parse((body.op as { body: string }).body).id);
+			return json(200, { protocol_version: 1, capability: "origin-repair-v1", epoch: state.epoch, ...result, projected_seq: projection.projectedSeq });
+		}
+		return json(projection.httpStatus, { error: projection.error, durable: true, retryable: projection.retryable });
+	} catch (error) { return mapHubError(error); }
 }
 
 async function handleGetChanges(
@@ -325,8 +374,7 @@ async function handleDeviceRename(request: Request, app: { env: SyncApiEnv; stor
 }
 
 async function handleRepairDrain(request: Request, app: { env: SyncApiEnv; store: HubStore }): Promise<Response> {
-	const expected = `Bearer ${app.env.CMEM_INTERNAL_PROJECTOR_SECRET ?? ""}`;
-	if (!app.env.CMEM_INTERNAL_PROJECTOR_SECRET || request.headers.get("Authorization") !== expected) {
+	if (!hasInternalCredential(request, app.env)) {
 		return errorResponse(401, "invalid internal projector credential");
 	}
 	let body: unknown;
@@ -381,6 +429,9 @@ async function handleRepairDrain(request: Request, app: { env: SyncApiEnv; store
 export async function startSyncApi(
 	env: SyncApiEnv = loadEnv(),
 	timeouts: SyncApiTimeouts = DEFAULT_SYNC_API_TIMEOUTS,
+	// Tests inject verdicts with a near expiry so a socket's deadline timer can
+	// be observed without waiting a real cache TTL.
+	authDependencies: AuthDependencies = defaultAuthDependencies(env),
 ): Promise<SyncApiApp> {
 	if (env.FORWARD_ORIGIN) {
 		throw new Error("FORWARD_ORIGIN is set: start the forward proxy (startForwardProxy), not the hub");
@@ -450,13 +501,20 @@ export async function startSyncApi(
 				pathname !== "/v1/sync/ops" &&
 				pathname !== "/v1/sync/changes" &&
 				pathname !== "/v1/sync/status" &&
+				pathname !== "/v1/sync/repair/head" &&
+				pathname !== "/v1/sync/repair" &&
 				pathname !== "/v1/sync/ws"
 			) {
 				return errorResponse(404, "not found");
 			}
 
-			const auth = await authenticateRequest(request, env);
+			const auth = await authenticateRequest(request, env, authDependencies);
 			if (!auth.ok) return auth.response;
+			if (pathname === "/v1/sync/repair/head" || pathname === "/v1/sync/repair") {
+				if (request.method !== "POST") return errorResponse(405, "use POST");
+				if (!auth.deviceId) return errorResponse(400, "missing X-Device-Id header");
+				return handleOriginRepair(request, ctx, auth.userId, auth.deviceId, auth.deviceName, pathname.endsWith("/head"));
+			}
 
 			if (pathname === "/v1/sync/ws") {
 				if (request.method !== "GET") return errorResponse(405, "use GET");
@@ -475,7 +533,13 @@ export async function startSyncApi(
 					return retryableStoreUnavailable("websocket upgrade", error);
 				}
 				const upgraded = server.upgrade(request, {
-					data: { userId: auth.userId, deviceId: auth.deviceId, registered: null },
+					data: {
+						userId: auth.userId,
+						deviceId: auth.deviceId,
+						authExpiresAtMs: auth.authExpiresAtMs,
+						registered: null,
+						timer: null,
+					},
 				});
 				if (!upgraded) return errorResponse(426, "expected Upgrade: websocket");
 				return undefined as unknown as Response;
@@ -499,11 +563,18 @@ export async function startSyncApi(
 				const registered: RegisteredSocket = {
 					userId: ws.data.userId,
 					deviceId: ws.data.deviceId,
+					authExpiresAtMs: ws.data.authExpiresAtMs,
 					send: (data) => { ws.send(data); },
 					close: (code, reason) => { ws.close(code, reason); },
 				};
 				ws.data.registered = registered;
 				sockets.add(registered);
+				// A quiet socket would otherwise never notice that the verdict
+				// behind it lapsed. Liveness gates every send, and this timer closes
+				// the socket (4401) at the deadline so a revoked token stops reading.
+				ws.data.timer = setTimeout(() => {
+					try { ws.close(AUTH_EXPIRED_CLOSE_CODE, "auth expired"); } catch { /* closed */ }
+				}, Math.max(0, ws.data.authExpiresAtMs - Date.now()));
 			},
 			message(ws, message) {
 				const text = typeof message === "string" ? message : new TextDecoder().decode(message);
@@ -512,6 +583,10 @@ export async function startSyncApi(
 				}
 			},
 			close(ws) {
+				if (ws.data.timer !== null) {
+					clearTimeout(ws.data.timer);
+					ws.data.timer = null;
+				}
 				if (ws.data.registered) sockets.remove(ws.data.registered);
 			},
 		},
